@@ -386,13 +386,13 @@ public struct CtlRunner {
         return nil
     }
 
-    /// 開始・停止・再起動。lovyanvpnctl が成功したら、同じ管理者の確認の中で AirPlay 連動の設定を合わせる
-    /// (開始・再起動 = オン、停止 = オフ)。lovyanvpnctl が失敗したら、設定には触れない。
+    /// 開始・停止・再起動。syncAirPlay が true で airplay 道具があるときだけ、lovyanvpnctl が成功したあと同じ管理者の確認の中で
+    /// AirPlay 連動の設定を合わせる (開始・再起動 = オン、停止 = オフ)。lovyanvpnctl が失敗したら、設定には触れない。
     /// 結果の ok は lovyanvpnctl の成否。設定の結果は airplay に入る (ok でも .failed / .missing のことがある)。
-    public func run(_ action: CtlAction) -> CtlResult {
+    public func run(_ action: CtlAction, syncAirPlay: Bool = true) -> CtlResult {
         if let why = airplayProblem { return CtlResult(ok: false, cancelled: false, output: "実行しない: \(why)") }
         let args = [action.rawValue]
-        guard let tools = airplay else {
+        guard syncAirPlay, let tools = airplay else {
             return run(args: args, prompt: "LovyanVPN がトンネルを\(action.title)します。")
         }
         let on = action != .stop

@@ -105,14 +105,26 @@ struct AirPlaySection: View {
         let link = model.airPlay
         VStack(alignment: .leading, spacing: 6) {
             Text("AirPlay 連動").font(.callout).bold()
-            Text(link.text).font(.callout).foregroundColor(link.mismatch ? .orange : .primary)
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            if let on = link.syncTo {
-                Button(on ? "同期する (設定をオンにする)…" : "同期する (設定を削除する)…") { model.syncAirPlay() }
+            Toggle("VPN の開始・停止に合わせて AirPlay 設定を切り替える", isOn: $model.airPlayLinkEnabled)
+                .toggleStyle(.checkbox).controlSize(.small).disabled(model.busy != nil)
+            if model.airPlayLinkEnabled {
+                Text(link.text).font(.callout).foregroundColor(link.mismatch ? .orange : .primary)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                if let on = link.syncTo {
+                    Button(on ? "同期する (設定をオンにする)…" : "同期する (設定を削除する)…") { model.syncAirPlay() }
+                        .controlSize(.small).disabled(model.busy != nil)
+                }
+                Text("開始・再起動で設定 (forceAirPlay2NTP) をオンにし、停止で削除する。そのたびに AirPlay と音声のヘルパーを再起動するので、再生中の音が途切れることがある。")
+                    .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if model.airPlaySetting == .on {
+                Text("連動はオフだが、システム設定 (forceAirPlay2NTP) はオンのまま残っている。")
+                    .font(.caption).foregroundColor(.orange).fixedSize(horizontal: false, vertical: true)
+                Button("設定を削除する…") { model.removeAirPlaySetting() }
                     .controlSize(.small).disabled(model.busy != nil)
+            } else {
+                Text("オフ (開始・停止時に macOS の AirPlay 設定を変更しない)。")
+                    .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Text("開始・再起動で設定 (forceAirPlay2NTP) をオンにし、停止で削除する。そのたびに AirPlay と音声のヘルパーを再起動するので、再生中の音が途切れることがある。")
-                .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

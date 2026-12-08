@@ -264,7 +264,7 @@ printf '%s\n' "$out" | /usr/bin/grep -qx "高さ.既定=${LAY_LIMIT}" && ok "ウ
 # 画面が辿る表は 1 つだけ: ビューが、欄を表から並べていること (欄を直接書き並べる形に戻していない)
 if /usr/bin/grep -q 'panelSections(tab)' Sources/App/PanelView.swift && /usr/bin/grep -q 'ForEach(PanelTab.allCases' Sources/App/PanelView.swift; then ok "ビューは、タブと欄を Core の表 (Layout.swift) から並べる"; else ng "ビューが、Core の表を辿っていない"; fi
 # 見ていない失敗の結果 (V31R-1): 見出しの印は Core の判定を使い、画面に出ているタブを、開閉とタブの切り替えで画面の状態へ伝える
-if /usr/bin/grep -q 'panelTabAttention(tab, airPlayMismatch: model.airPlay.mismatch, unseen: model.unseen)' Sources/App/PanelView.swift && /usr/bin/grep -q 'model.unseen.carriedNote(tab)' Sources/App/PanelView.swift; then ok "ビューは、見出しの印と、見ていない失敗の文を、画面の状態 (unseen) から出す"; else ng "ビューが、見ていない失敗の印・文を出していない"; fi
+if /usr/bin/grep -q 'panelTabAttention(tab, airPlayMismatch: model.airPlayLinkEnabled && model.airPlay.mismatch, unseen: model.unseen)' Sources/App/PanelView.swift && /usr/bin/grep -q 'model.unseen.carriedNote(tab)' Sources/App/PanelView.swift; then ok "ビューは、見出しの印と、見ていない失敗の文を、画面の状態 (unseen) から出す"; else ng "ビューが、見ていない失敗の印・文を出していない"; fi
 # パネルは独立したウィンドウ (v3.2): ポップオーバーを使わず、大きさを変えられる通常のウィンドウを、既定の大きさで作る
 AD=Sources/App/AppDelegate.swift
 # 注釈 (// 以降) を除いたソース。注釈に残った語で、照合が通らないようにする

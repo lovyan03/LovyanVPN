@@ -30,7 +30,7 @@ struct PanelView: View {
         Picker("", selection: $state.tab) {
             ForEach(PanelTab.allCases, id: \.self) { tab in
                 // 注意が要る表示 (AirPlay 連動の不一致、まだ見ていない失敗の結果) があるタブは、別のタブを開いていても、見出しの印で分かる
-                Text(panelTabLabel(tab, attention: panelTabAttention(tab, airPlayMismatch: model.airPlay.mismatch, unseen: model.unseen))).tag(tab)
+                Text(panelTabLabel(tab, attention: panelTabAttention(tab, airPlayMismatch: model.airPlayLinkEnabled && model.airPlay.mismatch, unseen: model.unseen))).tag(tab)
             }
         }
         .pickerStyle(.segmented)

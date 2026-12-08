@@ -5,6 +5,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,5 +195,54 @@ func TestMultiResponderAcknowledgesDroppedFrames(t *testing.T) {
 	time.Sleep(2 * cfgR.AckDelay)
 	if responder.ackSince.Load() != 0 || responder.St.KaTx.Load() != replyCount {
 		t.Fatal("unauthenticated packet scheduled an ACK")
+	}
+}
+
+func TestMultiResponderUnmatchedInitCountedAndLogged(t *testing.T) {
+	local := netip.MustParsePrefix("10.99.1.1/24")
+	ipA, ipB := netip.MustParseAddr("10.99.1.2"), netip.MustParseAddr("10.99.1.3")
+	macB := net.HardwareAddr{2, 0x6f, 0x76, 1, 0, 0x0c}
+	a, b := newWorld(t), newWorld(t)
+	b.kr = a.kr
+	var rejectLogs atomic.Int64
+	cfgA := a.responder()
+	cfgA.Logf = func(format string, args ...any) {
+		if strings.Contains(format, "どのピアにも一致しない開始メッセージ") {
+			rejectLogs.Add(1)
+		}
+	}
+	rc := listen(t)
+	link := &fakeLink{}
+	engines, err := NewResponder([]ResponderPeer{
+		{Config: cfgA, IP: ipA, MAC: macI},
+		{Config: b.responder(), IP: ipB, MAC: macB},
+	}, local, rc, link, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { engines[0].Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	sender := listen(t)
+	badInit := make([]byte, initLen)
+	badInit[0] = typeInit
+	for i := 0; i < 7; i++ {
+		if _, err := sender.WriteToUDPAddrPort(badInit, addrOf(rc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "unmatched init packets counted", 3*time.Second, func() bool {
+		return engines[0].St.HsRejectMAC.Load() == 7
+	})
+	if got := rejectLogs.Load(); got != 5 {
+		t.Fatalf("reject log count = %d, want 5", got)
+	}
+	if engines[1].St.HsRejectMAC.Load() != 0 {
+		t.Fatalf("engines[1].HsRejectMAC = %d, want 0", engines[1].St.HsRejectMAC.Load())
+	}
+	if engines[0].St.HsRespTx.Load() != 0 || engines[1].St.HsRespTx.Load() != 0 {
+		t.Fatal("responder replied to unmatched init")
 	}
 }

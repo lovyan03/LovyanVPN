@@ -359,5 +359,8 @@ say "導入した。サービスはまだ起動していない。"
 say "  起動:  sudo ${PREFIX#$DESTROOT}/bin/lovyanvpnctl start"
 say "  状態:  sudo ${PREFIX#$DESTROOT}/bin/lovyanvpnctl status"
 say "注意: plist を置いたので、起動しないまま再起動しても、起動時に自動で始まる。"
-say "      複製元 ${SOURCE} はそのまま残してある (不要になったら手で消す)。"
+if [ "$KEEP_ETC" = 0 ]; then
+  say "警告: 複製元 ${SOURCE} には秘密鍵と事前共有鍵 (PSK) が一般利用者権限のまま残っている。"
+  say "      初回疎通と鍵設定の確認が終わったら、復旧用に安全な場所へ保管するか、rm -rf '${SOURCE}' で削除する (手順は README.md)。"
+fi
 exit 0

@@ -428,10 +428,44 @@ do {
     let runner = CtlRunner(path: fakeCtl, mode: .direct, airplay: AirPlayTools(defaults: dPath, killall: kPath, domains: domains))
     let kills = ["killall cfprefsd", "killall AirPlayXPCHelper", "killall audiomxd"]
 
+    // 既定オフの挙動と UserDefaults への保存・再読込・オフ時の残存設定削除を別モデルで検証
+    do {
+        let suiteName = "com.lovyan03.lovyanvpn.test.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        resetCalls()
+        put(state: "stopped", profile: "default", profiles: ["default"])
+        let offModel = AppModel(options: Options(statusPath: statusPath, runner: runner, airPlayPlistPath: plistPath), defaults: ud)
+        check(!offModel.airPlayLinkEnabled, "AirPlay: 既定はオフ")
+        for action in [CtlAction.start, .restart, .stop] {
+            offModel.perform(action)
+            wait(offModel)
+        }
+        check(calls() == ["start", "restart", "stop"] && apCalls().isEmpty && isOn() == [false, false] && !offModel.messageIsError && !offModel.message.contains("AirPlay"),
+              "AirPlay: オフのときは開始・再起動・停止のいずれでも AirPlay 設定・ヘルパーに触れない", "\(calls()) \(apCalls())")
+        // 保存と再生成での読み出し
+        offModel.airPlayLinkEnabled = true
+        let reloaded = AppModel(options: Options(statusPath: statusPath, runner: runner, airPlayPlistPath: plistPath), defaults: ud)
+        check(reloaded.airPlayLinkEnabled, "AirPlay: UserDefaults に保存したオン状態が再生成で復元される")
+        // オンで開始したあとオフへ戻し、残存設定を削除できること
+        reloaded.perform(.start)
+        wait(reloaded)
+        check(isOn() == [true, true] && reloaded.airPlaySetting == .on, "AirPlay: オンで開始すると設定がオンになる")
+        reloaded.airPlayLinkEnabled = false
+        try? FileManager.default.removeItem(atPath: apLog)
+        reloaded.perform(.stop)
+        wait(reloaded)
+        check(apCalls().isEmpty && isOn() == [true, true], "AirPlay: オン→オフへ戻した後の停止では設定に触れない")
+        reloaded.removeAirPlaySetting()
+        wait(reloaded)
+        check(!reloaded.messageIsError && isOn() == [false, false] && reloaded.airPlaySetting == .off, "AirPlay: オフ状態でも残存設定を removeAirPlaySetting で削除できる", reloaded.message)
+    }
+
     resetCalls()
+    try? FileManager.default.removeItem(atPath: apLog)
     put(state: "stopped", profile: "default", profiles: ["default"])
-    let model = AppModel(options: Options(statusPath: statusPath, runner: runner, airPlayPlistPath: plistPath))
-    check(model.airPlaySetting == .off && !model.airPlay.mismatch && model.airPlay.syncTo == nil, "AirPlay: 停止中で設定なし → 一致", model.airPlay.text)
+    let model = AppModel(options: Options(statusPath: statusPath, runner: runner, airPlayPlistPath: plistPath), defaults: nil, initialAirPlayLinkEnabled: true)
+    check(model.airPlaySetting == .off && !model.airPlay.mismatch && model.airPlay.syncTo == nil && model.airPlay.text.contains("設定も無い"), "AirPlay: 停止中で設定なし → 一致", model.airPlay.text)
     // 開始: lovyanvpnctl start のあと、設定をオンにする
     model.perform(.start)
     wait(model)
@@ -544,7 +578,7 @@ do {
     // 古い停止の記録のままでも、待ち (15 秒) が過ぎて削除する同期を出し直さない
     _ = runner.syncAirPlay(on: true)
     put(state: "stopped", age: 86400, profile: "default", profiles: ["default"])
-    let old = AppModel(options: Options(statusPath: statusPath, runner: runner, airPlayPlistPath: plistPath))
+    let old = AppModel(options: Options(statusPath: statusPath, runner: runner, airPlayPlistPath: plistPath), defaults: nil, initialAirPlayLinkEnabled: true)
     check(old.evaluation.health == .stopped && old.airPlaySetting == .on && !old.airPlay.mismatch && old.airPlay.syncTo == nil && old.airPlay.text.contains("現在は確認できない"),
           "V3R-3: 1 日前の停止の記録 + 設定オン → 削除する向きを出さない", old.airPlay.text)
     try? FileManager.default.removeItem(atPath: apLog)
@@ -582,7 +616,7 @@ do {
     FileManager.default.createFile(atPath: badDefaults, contents: Data("#!/bin/sh\necho 'Could not read domain: I/O failure' >&2\nexit 2\n".utf8))
     chmod(badDefaults, 0o700)
     put(profile: "default", profiles: ["default"])
-    let bad = AppModel(options: Options(statusPath: statusPath, runner: CtlRunner(path: fakeCtl, mode: .direct, airplay: AirPlayTools(defaults: badDefaults, killall: kPath, domains: domains)), airPlayPlistPath: plistPath))
+    let bad = AppModel(options: Options(statusPath: statusPath, runner: CtlRunner(path: fakeCtl, mode: .direct, airplay: AirPlayTools(defaults: badDefaults, killall: kPath, domains: domains)), airPlayPlistPath: plistPath), defaults: nil, initialAirPlayLinkEnabled: true)
     bad.perform(.stop)
     wait(bad)
     check(calls().last == "stop" && bad.messageIsError && bad.message.contains("停止は実行したが、AirPlay 連動の設定に失敗した") && bad.message.contains("設定を読めなかった") && bad.message.contains("I/O failure") && !bad.message.contains("オフにした"),
@@ -763,6 +797,7 @@ do {
     check(calls() == ["start"] && !model.messageIsError && model.message.hasPrefix("開始: 実行した") && !model.message.contains("AirPlay"), "連動なしの起動: 開始は lovyanvpnctl だけ (従来の表示)", model.message)
     model.settleSeconds = 0 // 操作の直後の待ちが過ぎたことにする
     check(model.airPlay.syncTo == true, "連動なしの起動: ずれの表示は出る (設定のファイルが無い = オフ)")
+    model.airPlayLinkEnabled = true
     model.syncAirPlay()
     wait(model)
     check(model.messageIsError && model.message.contains("実行しない") && calls() == ["start"], "連動なしの起動: 同期は実行しない", model.message)
@@ -824,6 +859,7 @@ do {
     wait(model)
     check(model.messageTab == .log, "準備: 結果の出し先が「ログ」")
     if model.airPlay.syncTo != nil {
+        model.airPlayLinkEnabled = true
         model.syncAirPlay()
         check(model.messageTab == .status, "AirPlay 連動の同期: 結果の出し先は「状態」")
         wait(model)

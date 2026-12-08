@@ -4,16 +4,17 @@ macOS 向けの自前 L2 暗号化トンネル VPN です。Noise Protocol + UDP
 
 - **L2 トンネル**: Bonjour / 画面共有 / AirPlay など同一 LAN 前提のサービスをそのまま利用できます
 - **ログイン前到達性**: LaunchDaemon として常駐し、macOS の再起動後・ログイン前でも接続できます（FileVault 有効機は最初のロック解除後から稼働）
-- **メニューバーアプリ**: 接続状態の確認、開始/停止/再起動、接続先やプロファイルの管理、AirPlay 連動に対応しています
+- **メニューバーアプリ**: 接続状態の確認、開始/停止/再起動、接続先やプロファイルの管理、任意の AirPlay 連動（既定オフ）に対応しています
 - **複数ピア対応**: responder（待ち受け側）は複数の initiator（接続側）からの同時接続を受け付けられます
+
+セキュリティモデルや信頼境界の詳細は [SECURITY.md](SECURITY.md) を参照してください。
 
 ## 動作要件
 
 - macOS 13 以降（Apple Silicon / Intel）
 - Go 1.26 以降（デーモン / CLI のビルド。初回ビルド時に Go モジュール取得のためネットワーク接続が必要）
-- Xcode または Command Line Tools（`swiftc`、メニューバーアプリのビルド）
+- Xcode または Command Line Tools（`swiftc`、メニューバーアプリのビルド。Apple Developer 登録は不要、ad-hoc 署名で動作）
 - 常駐サービスの導入・操作には管理者権限（`sudo`）が必要
-- `/usr/local` が `root` 所有であり、書き込みを許す ACL が付いていないこと（詳細は [packaging/README.md](packaging/README.md)）
 
 ## ディレクトリ構成
 
@@ -28,6 +29,18 @@ macOS 向けの自前 L2 暗号化トンネル VPN です。Noise Protocol + UDP
 ## クイックスタート（2 台の Mac で接続する）
 
 待ち受ける側の Mac を **responder**、接続を始める側の Mac を **initiator** と呼びます。以下のコマンドはすべてリポジトリのルートディレクトリで実行してください。
+
+### 0. 導入前の確認（鍵を作る前に両機で確認）
+
+鍵交換のあとに環境制約で止まらないよう、先に次の 2 点を確認してください:
+
+1. **導入先 `/usr/local` の所有者・ACL**:
+   ```sh
+   ls -lde /usr/local /Library/LaunchDaemons
+   ```
+   所有者が `root` であり、グループ・他人の書き込み権限がなく、**権限を付与する ACL（`allow` 項目）が付いていないこと**が必要です（`allow` ACL が 1 つでもあると `install.sh` が終了コード 2 で拒否します）。
+2. **トンネル内サブネットの競合**:
+   既定のトンネル内アドレスは `10.99.1.0/24`（responder: `10.99.1.1/24`、initiator: `10.99.1.2/24`）です。利用中の LAN や他 VPN と重なる場合は、後述の `bin/lovyanvpn tune -host-cidr ...` で変更してください。
 
 ### 1. 取得とビルド（両機で実行）
 
@@ -56,7 +69,7 @@ bin/lovyanvpn keygen -role responder -psk
 bin/lovyanvpn keygen -role initiator
 ```
 
-responder で生成された `~/.lovyanvpn/psk.key` を安全な経路で initiator の `~/.lovyanvpn/psk.key` にコピーし、権限を `600` にします:
+responder で生成された `~/.lovyanvpn/psk.key` を **安全な経路（AirDrop・`scp`・暗号化媒体など。平文メールやチャットは避ける）** で initiator の `~/.lovyanvpn/psk.key` にコピーし、権限を `600` にします:
 
 ```sh
 chmod 600 ~/.lovyanvpn/psk.key
@@ -74,9 +87,12 @@ bin/lovyanvpn setpeer -pub '<responderの公開鍵>' -endpoint vpn.example.com:4
 bin/lovyanvpn check
 ```
 
-> 既定のトンネル内アドレスは responder が `10.99.1.1/24`、initiator が `10.99.1.2/24`、待ち受けポートは UDP `47800` です（変更したい場合は `bin/lovyanvpn tune -host-cidr ...` を使用）。responder 側のルータで UDP `47800` のポート転送を設定し、macOS ファイアウォールが有効な場合は導入後の `/usr/local/lovyanvpn/bin/lovyanvpn` への着信を許可してください。
+### 3. ネットワーク準備（responder 側）
 
-### 3. 常駐サービスの導入と起動
+- 待ち受けポートの既定は **UDP `47800`** です。外部回線から接続する場合は、responder 側のルータで UDP `47800` を responder の Mac へポート転送してください。
+- macOS ファイアウォールが有効な場合は、次の手順で導入される `/usr/local/lovyanvpn/bin/lovyanvpn` への着信を許可してください。
+
+### 4. 常駐サービスの導入と起動
 
 導入前に `--dry-run` で処理内容を確認できます（root 不要）:
 
@@ -105,9 +121,15 @@ sudo /usr/local/lovyanvpn/bin/lovyanvpnctl status
 ping -c 3 10.99.1.1
 ```
 
-> `~/.lovyanvpn` は初回導入の複製元であり、導入後の常駐サービスは `/usr/local/lovyanvpn/etc/` のみを参照します。
+### 5. 初回設定ディレクトリ `~/.lovyanvpn` の後始末
 
-### 4. メニューバーアプリの導入（任意）
+導入後の常駐サービスは `/usr/local/lovyanvpn/etc/` のみを参照します。`~/.lovyanvpn` には秘密鍵と PSK が一般ユーザー権限で残っているため、**初回疎通と鍵設定の確認が完了したら**、安全な場所へ退避するか削除してください:
+
+```sh
+rm -rf ~/.lovyanvpn
+```
+
+### 6. メニューバーアプリの導入（任意）
 
 ```sh
 app/build.sh
@@ -115,9 +137,9 @@ cp -R app/build/LovyanVPN.app /Applications/
 open /Applications/LovyanVPN.app
 ```
 
-> **注意**: メニューバーアプリから開始・停止・再起動を行うと、AirPlay 連動のため macOS の AirPlay 設定（`forceAirPlay2NTP`）も切り替わります。CLI（`lovyanvpnctl`）のみで運用する場合は AirPlay 設定は変更されません。詳細は [app/README.md](app/README.md) を参照してください。
+AirPlay 連動（`forceAirPlay2NTP` の自動切替）は**既定オフ**です。トンネル越しに AirPlay を使う場合のみ、アプリ内のチェックボックスからオンにしてください。詳細は [app/README.md](app/README.md) を参照してください。
 
-## 導入後に設定を直す・うまくいかないとき
+## 導入後に設定を直す・症状別の切り分け
 
 - **接続先（initiator）や待ち受けポート（responder）の変更**:
   ```sh
@@ -125,10 +147,16 @@ open /Applications/LovyanVPN.app
   sudo /usr/local/lovyanvpn/bin/lovyanvpnctl restart
   ```
 - **初回導入直後に相手の公開鍵・PSK を間違えた場合**: `~/.lovyanvpn` を修正したうえで `sudo packaging/uninstall.sh --purge` → `sudo packaging/install.sh --role <役割>` をやり直してください（`--purge` なしでは `/usr/local/lovyanvpn/etc/` の設定が引き継がれます）。
-- **導入が検査で止まる・繋がらない場合**: `/usr/local` の所有者・ACL、macOS ファイアウォールの許可、FileVault の制約、ログ確認（`sudo /usr/local/lovyanvpn/bin/lovyanvpnctl log 200`）の詳細は [packaging/README.md](packaging/README.md) を参照してください。
+- **症状別の切り分け**:
+  - `install.sh` が終了コード 2 で止まる → 出力のパスに対し `ls -lde <パス>` で所有者・`allow` ACL を確認してください。
+  - `status` が「未接続」のまま → **responder 側**で `sudo /usr/local/lovyanvpn/bin/lovyanvpnctl log 100` を確認してください。
+    - 接続試行の時刻・送信元と一致する「開始メッセージの検証値が合わない」／「どのピアにも一致しない開始メッセージ」が出ていれば、PSK または公開鍵の不一致が有力候補です（認証前パケットのため第三者からの着信でも記録され、起動後 5 回でログ出力は打ち切られます）。
+    - ログが無いだけでは未着と断定できません（5 回上限に達している場合もあります）。着信自体が無い場合は、ルータのポート転送または macOS ファイアウォールを確認してください。
+  - 始まらない・経路が重なる → `sudo /usr/local/lovyanvpn/bin/lovyanvpnctl log 100` および `/usr/local/lovyanvpn/var/launchd.log` を確認してください。詳細は [packaging/README.md](packaging/README.md) を参照してください。
 
 ## 運用・詳細ドキュメント
 
+- セキュリティモデル・信頼境界: [SECURITY.md](SECURITY.md)
 - 常駐パッケージの詳細、プロファイル管理、複数ピア設定、復旧手順: [packaging/README.md](packaging/README.md)
 - メニューバーアプリの使い方・仕様: [app/README.md](app/README.md)
 
@@ -145,6 +173,8 @@ app/test.sh
 
 ## アンインストール
 
+メニューバーアプリで AirPlay 連動（`forceAirPlay2NTP`）を使っていた場合は、**`uninstall.sh` を実行する前**にアプリで連動をオンにして「停止」（またはオフ状態で表示される「設定を削除する…」）を実行し、設定が戻ったことを確認してから以下を実行してください。
+
 `uninstall.sh` は事前検査に `bin/lovyanvpn` を使います（消している場合は先に `scripts/build.sh` を実行するか `--binary` で指定してください）。
 
 ```sh
@@ -156,8 +186,8 @@ sudo packaging/uninstall.sh --purge
 ```
 
 上記では以下は削除されないため、不要であれば手動で片付けてください:
-- メニューバーアプリ: アプリから「停止」（AirPlay 設定を戻す）→「ログイン時に開く」をオフ → 終了してから `/Applications/LovyanVPN.app` を削除
-- 初回設定の複製元: `~/.lovyanvpn` を削除
+- メニューバーアプリ: 「ログイン時に開く」をオフ → アプリを終了してから `/Applications/LovyanVPN.app` を削除
+- 初回設定の複製元（まだ残している場合）: `~/.lovyanvpn` を削除
 
 ## License
 

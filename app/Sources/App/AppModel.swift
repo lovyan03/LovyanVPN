@@ -53,12 +53,17 @@ final class AppModel: ObservableObject {
     @Published var profileNameDraft = ""                    // 追加する名前・新しい名前
     @Published private(set) var profileJSON: String?        // 追加する内容 (貼り付けたもの。事前共有鍵を含むので、画面には出さない)
     @Published private(set) var profileErrors: [String] = []
-    // AirPlay 連動 (Core の AirPlay.swift)
+    // AirPlay 連動 (Core の AirPlay.swift)。既定オフ (利用者がオンにしたときだけ開始・停止に連動する)
+    static let airPlayLinkKey = "airPlayLinkEnabled"
     @Published private(set) var airPlaySetting: AirPlaySetting
+    @Published var airPlayLinkEnabled: Bool {
+        didSet { defaults?.set(airPlayLinkEnabled, forKey: Self.airPlayLinkKey) }
+    }
 
     let statusPath: String
     let airPlayPlistPath: String
     private let runner: CtlRunner
+    private let defaults: UserDefaults?
     private var timer: Timer?
     private let logWindow = LogWindow()
 
@@ -67,12 +72,15 @@ final class AppModel: ObservableObject {
     /// 記録の末尾として読む行数。
     static let logLines = 200
 
-    init(options: Options) {
+    init(options: Options, defaults: UserDefaults? = nil, initialAirPlayLinkEnabled: Bool? = nil) {
         statusPath = options.statusPath
         airPlayPlistPath = options.airPlayPlistPath
         runner = options.runner
+        let resolvedDefaults = defaults ?? (options.runner.mode == .admin ? .standard : nil)
+        self.defaults = resolvedDefaults
         evaluation = evaluate(readStatusSource(path: options.statusPath), now: Date())
         airPlaySetting = readAirPlaySetting(path: options.airPlayPlistPath)
+        airPlayLinkEnabled = initialAirPlayLinkEnabled ?? (resolvedDefaults?.bool(forKey: Self.airPlayLinkKey) ?? false)
         refreshLogin(note: "")
     }
 
@@ -131,8 +139,9 @@ final class AppModel: ObservableObject {
         guard busy == nil else { return }
         beginOperation(action.title, tab: .status)
         let runner = self.runner
+        let syncAirPlay = self.airPlayLinkEnabled
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = runner.run(action)
+            let r = runner.run(action, syncAirPlay: syncAirPlay)
             DispatchQueue.main.async {
                 self.busy = nil
                 self.messageIsError = !r.ok && !r.cancelled
@@ -459,11 +468,20 @@ final class AppModel: ObservableObject {
         airPlayLink(evaluation, setting: airPlaySetting, now: Date(), ops: tunnelOps, settle: settleSeconds)
     }
 
-    /// 設定を、今のトンネルの状態に合わせ直す (ずれがあるときだけ。向きは、ボタンに出しているもの)。
+    /// 設定を、今のトンネルの状態に合わせ直す (連動オンかつずれがあるときだけ。向きは、ボタンに出しているもの)。
     /// 呼ぶのは「同期する」ボタンだけ (ずれを見つけても、自動では実行しない)。
     func syncAirPlay() {
-        guard busy == nil, let on = airPlay.syncTo else { return }
-        let title = "AirPlay 連動の同期"
+        guard airPlayLinkEnabled, busy == nil, let on = airPlay.syncTo else { return }
+        runAirPlaySync(on: on, title: "AirPlay 連動の同期")
+    }
+
+    /// 連動オフのときに残っている AirPlay 設定 (forceAirPlay2NTP) だけを削除する。
+    func removeAirPlaySetting() {
+        guard busy == nil, airPlaySetting == .on else { return }
+        runAirPlaySync(on: false, title: "AirPlay 設定の削除")
+    }
+
+    private func runAirPlaySync(on: Bool, title: String) {
         beginOperation(title, tab: .status)
         let runner = self.runner
         DispatchQueue.global(qos: .userInitiated).async {

@@ -90,6 +90,9 @@ func (g *responderGroup) receive(b []byte, limit int, from netip.AddrPort, pt, k
 				return
 			}
 		}
+		if g.peers[0].St.HsRejectMAC.Add(1) <= 5 {
+			g.peers[0].cfg.Logf("handshake 拒否: どのピアにも一致しない開始メッセージ from=%s (事前共有鍵か、相手が登録したこちらの公開鍵が食い違っている可能性)", from)
+		}
 	case typeData:
 		if e := g.sessionPeer(be.Uint32(b[4:])); e != nil {
 			e.St.UdpRx.Add(1)

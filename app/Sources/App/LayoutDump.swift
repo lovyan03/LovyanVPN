@@ -7,7 +7,7 @@ import SwiftUI
 /// (呼ぶのは、編集の欄を開く・閉じる操作だけ)。
 func dumpLayout(_ options: Options) {
     _ = NSApplication.shared
-    let model = AppModel(options: options)
+    let model = AppModel(options: options, defaults: nil, initialAirPlayLinkEnabled: true)
     for tab in PanelTab.allCases {
         print("タブ.\(tab.rawValue)=\(tab.title)")
         print("タブ.\(tab.rawValue).欄=\(panelSections(tab).map(\.rawValue).joined(separator: ","))")
