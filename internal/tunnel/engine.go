@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/flynn/noise"
@@ -587,6 +588,13 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 
 // ---------------------------------------------------------------- 受信
 
+// fastUDPConn は固定タイムアウト受信と単一ピア connect() 高速送信に対応する UDP ソケットの拡張インタフェース。
+type fastUDPConn interface {
+	ReadUDPWithDefaultTimeout(b []byte) (int, netip.AddrPort, error)
+	ConnectPeer(to netip.AddrPort) error
+	DisconnectPeer()
+}
+
 func (e *Engine) rxLoop(ctx context.Context) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -597,14 +605,28 @@ func (e *Engine) rxLoop(ctx context.Context) {
 	buf := make([]byte, limit+1) // 1 バイト余分に読んで、上限を超えたものを見分ける
 	pt := make([]byte, 0, e.cfg.MaxFrame+tagLen)
 	ka := make([]byte, dataHdrLen+tagLen)
+	fast, hasFast := e.conn.(fastUDPConn)
 	for ctx.Err() == nil {
 		e.St.sampleThreadCPU(&generation, baseline, &e.St.rxCPU)
-		e.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		n, from, err := e.conn.ReadFromUDPAddrPort(buf)
+		var (
+			n    int
+			from netip.AddrPort
+			err  error
+		)
+		if hasFast {
+			n, from, err = fast.ReadUDPWithDefaultTimeout(buf)
+		} else {
+			e.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, from, err = e.conn.ReadFromUDPAddrPort(buf)
+		}
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				e.St.udpRxEmpty.Add(1)
+				continue
+			}
+			if hasFast && e.cfg.Initiator && errors.Is(err, syscall.ECONNREFUSED) {
+				fast.DisconnectPeer()
 				continue
 			}
 			if ctx.Err() == nil {
@@ -920,6 +942,9 @@ func (e *Engine) handleResp(b []byte, from netip.AddrPort, ka []byte) {
 	e.awaitSince.Store(0)
 	e.lastRx.Store(now)
 	e.hsMu.Unlock()
+	if fast, ok := e.conn.(fastUDPConn); ok {
+		_ = fast.ConnectPeer(from)
+	}
 	e.cfg.Logf("handshake 完了 (initiator) peer=%s 往復=%.1fms 試行=%d 理由=%s 鍵世代=%d", from, float64(rtt)/1e6, attempt, reason, e.St.HsOK.Add(1))
 	// すぐに空のデータを送る: responder は、新しい鍵のデータを受けて初めて世代と相手アドレスを切り替える。
 	e.send(ka, nil)
@@ -1045,6 +1070,12 @@ func (e *Engine) maybeInit(now int64) {
 	e.hsMu.Unlock()
 
 	eps := e.cfg.Endpoints()
+	if fast, ok := e.conn.(fastUDPConn); ok {
+		curEP := e.endpoint.Load()
+		if attempt > 1 || reason != "鍵の更新" || len(eps) != 1 || curEP == nil || *curEP != eps[0] {
+			fast.DisconnectPeer()
+		}
+	}
 	sent := 0
 	for _, ep := range eps {
 		if _, err := e.writeUDP(msg, ep); err == nil {

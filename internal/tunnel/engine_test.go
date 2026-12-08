@@ -106,7 +106,7 @@ func addrOf(c *net.UDPConn) netip.AddrPort {
 	return c.LocalAddr().(*net.UDPAddr).AddrPort()
 }
 
-func keypair(t *testing.T) noise.DHKey {
+func keypair(t testing.TB) noise.DHKey {
 	t.Helper()
 	k, err := GenerateKeypair()
 	if err != nil {
@@ -115,7 +115,7 @@ func keypair(t *testing.T) noise.DHKey {
 	return k
 }
 
-func randKey(t *testing.T) []byte {
+func randKey(t testing.TB) []byte {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		t.Fatal(err)
@@ -184,7 +184,7 @@ type world struct {
 	psk    []byte
 }
 
-func newWorld(t *testing.T) *world {
+func newWorld(t testing.TB) *world {
 	return &world{ki: keypair(t), kr: keypair(t), psk: randKey(t)}
 }
 
