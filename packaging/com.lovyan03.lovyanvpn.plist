@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  lovyanvpn の常駐サービス (LaunchDaemon)。置き場所は /Library/LaunchDaemons/com.lovyan03.lovyanvpn.plist (root:wheel 644)。
+  root で、ログインの前から動く。responder / initiator の違いは /usr/local/lovyanvpn/etc/ のプロファイルから決まり、
+  この plist は両機で同じ。
+  -pub は、状態の抜粋を誰でも読める形で置く場所 (/usr/local/lovyanvpn/pub/status.json。利用者のセッションのアプリ用)。
+  導入・削除は packaging/install.sh と uninstall.sh、起動・停止は /usr/local/lovyanvpn/bin/lovyanvpnctl で行う。
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.lovyan03.lovyanvpn</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/lovyanvpn/bin/lovyanvpn</string>
+		<string>serve</string>
+		<string>-etc</string>
+		<string>/usr/local/lovyanvpn/etc</string>
+		<string>-var</string>
+		<string>/usr/local/lovyanvpn/var</string>
+		<string>-pub</string>
+		<string>/usr/local/lovyanvpn/pub</string>
+	</array>
+
+	<!-- 起動時 (ログインの前) と、ロードしたときに始める。 -->
+	<key>RunAtLoad</key>
+	<true/>
+
+	<!-- 終わったら (正常終了でも異常終了でも) 起動し直す。止めるのは lovyanvpnctl stop (ジョブごと外す)。 -->
+	<key>KeepAlive</key>
+	<true/>
+
+	<!-- 起動し直す間隔の下限 (秒)。始められない状態 (経路の重なり・設定の誤り) で、短い間隔の再起動を繰り返さない。 -->
+	<key>ThrottleInterval</key>
+	<integer>15</integer>
+
+	<!-- 停止の SIGTERM から強制終了までの猶予 (秒)。serve は SIGTERM で feth を片付けて終わる (内部の上限は 8 秒)。 -->
+	<key>ExitTimeOut</key>
+	<integer>20</integer>
+
+	<!-- 省電力のための間引き (タイマーの遅延・CPU の制限) を受けない。生存確認と復帰の検出は 100ms 刻みのタイマーで動く。 -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+
+	<!--
+	  serve の記録は /usr/local/lovyanvpn/var/lovyanvpn.log に出る (serve が自分で書き、大きくなったら切り替える)。
+	  ここに出るのは、記録のファイルを開く前の起動の失敗と、異常終了のときの出力だけ。
+	-->
+	<key>StandardOutPath</key>
+	<string>/usr/local/lovyanvpn/var/launchd.log</string>
+	<key>StandardErrorPath</key>
+	<string>/usr/local/lovyanvpn/var/launchd.log</string>
+
+	<key>WorkingDirectory</key>
+	<string>/usr/local/lovyanvpn/var</string>
+</dict>
+</plist>

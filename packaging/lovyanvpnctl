@@ -1,0 +1,244 @@
+#!/bin/bash
+# lovyanvpn の常駐サービスの操作。置き場所は /usr/local/lovyanvpn/bin/lovyanvpnctl。
+#
+#   sudo lovyanvpnctl status     サービスの状態 (launchd)、トンネルの状態 (serve が書く状態 JSON)、記録の末尾を表示する
+#   sudo lovyanvpnctl start      サービスを始める (止めてあれば有効に戻してから)
+#   sudo lovyanvpnctl stop       サービスを止める。start するまで、再起動しても始まらない
+#   sudo lovyanvpnctl restart    サービスを起動し直す
+#   sudo lovyanvpnctl log [行数]  記録の末尾を表示する (既定 50 行)
+#   sudo lovyanvpnctl set-endpoints ホスト:ポート[,ホスト:ポート...]   接続先を書き換える (initiator 専用)
+#   sudo lovyanvpnctl set-listen ポート                                 待ち受けのポートを書き換える (responder 専用)
+#   sudo lovyanvpnctl profiles                    プロファイルの一覧と、有効なものを表示する (何も変えない)
+#   sudo lovyanvpnctl switch 名前                  有効なプロファイルを切り替えて、サービスを起動し直す
+#   sudo lovyanvpnctl add-profile 名前 < JSON      プロファイルを足す (内容は標準入力の JSON。README の「プロファイル」を参照)
+#   sudo lovyanvpnctl remove-profile 名前          プロファイルを消す (有効なものは消せない)
+#   sudo lovyanvpnctl rename-profile 旧 新         プロファイルの名前を変える (有効なものなら追随する)
+#   lovyanvpnctl --dry-run start|stop|restart|set-endpoints …|set-listen …|switch …|add-profile …|remove-profile …|rename-profile …
+#                                              何もせず、実行するコマンドだけを表示する (root 不要)
+#
+# 設定はプロファイル方式: 接続先ごとの組を etc/profiles/<名前>.json に持ち、etc/active が指す 1 つだけが有効。
+# set-endpoints / set-listen は、有効なプロファイルの該当の項目だけを書き換える (引数の検査・書く前後の検査・元の内容の
+# 退避は、バイナリの同名のサブコマンドが行う)。書き換えは再起動するまで反映されない。このコマンドは再起動しない。
+#   終了コード: 0 = 書き換えた (または既に同じ値) / 2 = 使い方・引数の形の誤り / 1 = それ以外の失敗 (役割が合わない等)
+# switch は、切り替えと再起動を 1 回で行う (GUI からの管理者の確認を 1 回にするため)。切り替え先が無い・serve の検査を
+# 通らない場合は、何も変えず、再起動もしない。既にそのプロファイルが有効なら、何も変えず、再起動もしない (終了コード 0)。
+# サービスを止めてある (ロードされていない) ときは、切り替えだけを行い、始めない (始めるのは lovyanvpnctl start)。
+#   終了コード: 0 = 切り替えた (動いていれば起動し直した)・既に有効 / 2 = 使い方・名前の形の誤り /
+#               1 = それ以外の失敗 (切り替えていない、または切り替えたが起動し直せない。メッセージにどちらかを出す)
+# add-profile / remove-profile / rename-profile は再起動しない (有効なプロファイルの中身は変わらない)。
+# profiles は、root でなければ読めない (etc は root だけが読める)。公開用の状態ファイル (pub/status.json) の
+# profile・profiles に、動いているサービスが使っているプロファイルの名前と、在るものの名前の一覧がある。
+#
+# status の終了コード: 0 = 動いていて接続中 / 1 = 動いているが通信できない (未接続、または鍵はあるがデータ面が止まっている) / 3 = 動いていない / 4 = 状態が分からない
+#   0 と 1 を返すのは、launchd の上でサービスが実際に動いていて (state = running)、その pid が状態 JSON を書いた
+#   プロセスと同じで、状態 JSON が新しい場合だけ。状態 JSON は「最後に書いた内容」なので、それだけでは、止めた直後や
+#   手で起動した別の実行が残した新しい内容を「動いている」と読んでしまう。launchd では動いていないのに状態 JSON が
+#   新しい場合は 3、launchd で動いている pid と状態 JSON の pid が違う場合 (起動し直した直後など) は 4。
+# 書き方の決まり: 変数の直後に日本語や全角記号を続けるときは ${名前} と書く。
+
+set -u
+
+LABEL=com.lovyan03.lovyanvpn
+TARGET="system/$LABEL"
+PREFIX=/usr/local/lovyanvpn
+LAUNCHCTL=/bin/launchctl   # PREFIX・LAUNCHCTL・ADMIN_UID の 3 行は、試験が写しの中で書き換える (実行時に外から変える手段は無い)
+ADMIN_UID=0
+PLIST="/Library/LaunchDaemons/$LABEL.plist"
+TOOL="$PREFIX/bin/lovyanvpn"
+ETC="$PREFIX/etc"
+VAR="$PREFIX/var"
+LOG="$VAR/lovyanvpn.log"
+LAUNCHD_LOG_WARN=1048576   # launchd.log がこれ (1MB) を超えたら status で知らせる
+
+say()  { printf '%s\n' "$*"; }
+fail() { printf 'lovyanvpnctl: %s\n' "$*" >&2; exit "${RC:-1}"; }
+
+DRY=0
+if [ "${1:-}" = --dry-run ]; then DRY=1; shift; fi
+CMD="${1:-}"
+[ $# -gt 0 ] && shift
+
+run() {
+  if [ "$DRY" = 1 ]; then say "[dry-run] $*"; return 0; fi
+  "$@"
+}
+need_root() {
+  [ "$DRY" = 1 ] || [ "$(id -u)" = "$ADMIN_UID" ] || { RC=2 fail "root で実行する (sudo lovyanvpnctl ${CMD})"; }
+}
+loaded() { "$LAUNCHCTL" print "$TARGET" >/dev/null 2>&1; }
+# service_state は、launchctl print の出力 (標準入力) から、サービスの実際の状態を 1 語で出す:
+# 「running:PID」(state = running で pid がある) か「notrunning」(それ以外)。ジョブ自身の項目は行頭のタブが 1 つ。
+service_state() {
+  /usr/bin/awk -F' = ' '
+    /^\tstate = / && st == "" { st = $2 }
+    /^\tpid = /   && pid == "" { pid = $2 }
+    END { if (st == "running" && pid ~ /^[1-9][0-9]*$/) print "running:" pid; else print "notrunning" }'
+}
+# wait_unloaded は、ジョブが外れる (serve が片付けて終わる) まで待つ。
+wait_unloaded() {
+  local n=0
+  while loaded && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
+  ! loaded
+}
+
+do_start() {
+  [ -f "$PLIST" ] || [ "$DRY" = 1 ] || { RC=2 fail "$PLIST が無い (導入されていない)"; }
+  run "$LAUNCHCTL" enable "$TARGET" || fail "有効にできない"
+  if [ "$DRY" = 0 ] && loaded; then
+    run "$LAUNCHCTL" kickstart "$TARGET" || fail "始められない"
+  else
+    run "$LAUNCHCTL" bootstrap system "$PLIST" || fail "ロードできない (launchctl print ${TARGET} と ${VAR}/launchd.log を見る)"
+  fi
+}
+
+do_stop() {
+  # 先に無効にする: ここで止めたサービスが、再起動で勝手に始まらないようにする (復旧の手順は、両端を止めたまま進める)。
+  run "$LAUNCHCTL" disable "$TARGET" || fail "無効にできない"
+  if [ "$DRY" = 1 ]; then
+    say "[dry-run] $LAUNCHCTL bootout $TARGET"
+    return 0
+  fi
+  if loaded; then
+    "$LAUNCHCTL" bootout "$TARGET" || true   # 外れる途中だと失敗で返ることがある。下で実際に外れたかを確かめる
+    wait_unloaded || fail "サービスが止まらない (launchctl print ${TARGET} で状態を見る)"
+  fi
+}
+
+case "$CMD" in
+  start)
+    need_root
+    do_start
+    [ "$DRY" = 1 ] || say "始めた。状態は sudo lovyanvpnctl status (接続まで数秒かかる)"
+    ;;
+  stop)
+    need_root
+    do_stop
+    [ "$DRY" = 1 ] || say "止めた。sudo lovyanvpnctl start まで、再起動しても始まらない"
+    ;;
+  restart)
+    need_root
+    if [ "$DRY" = 0 ] && loaded; then
+      run "$LAUNCHCTL" enable "$TARGET" || fail "有効にできない"
+      run "$LAUNCHCTL" kickstart -k "$TARGET" || fail "起動し直せない"
+    else
+      [ "$DRY" = 1 ] && say "[dry-run] (ロード済みなら) $LAUNCHCTL kickstart -k $TARGET  (未ロードなら) 下の start と同じ"
+      do_start
+    fi
+    [ "$DRY" = 1 ] || say "起動し直した。状態は sudo lovyanvpnctl status"
+    ;;
+  status)
+    say "== サービス (launchd) =="
+    svc=notrunning
+    if out="$("$LAUNCHCTL" print "$TARGET" 2>/dev/null)"; then
+      svc="$(printf '%s\n' "$out" | service_state)"
+      say "ロード済み (${svc})"
+      printf '%s\n' "$out" | /usr/bin/grep -E '^[[:space:]]*(state|pid|last exit code|runs) = ' | sed 's/^[[:space:]]*/  /'
+    elif [ -f "$PLIST" ]; then
+      say "ロードされていない (止めてある、またはまだ始めていない。sudo lovyanvpnctl start で始める)"
+    else
+      say "導入されていない (${PLIST} が無い)"
+    fi
+    if "$LAUNCHCTL" print-disabled system 2>/dev/null | /usr/bin/grep -Eq "\"$LABEL\" => (disabled|true)"; then
+      say "  無効にしてある (lovyanvpnctl stop による。再起動しても始まらない)"
+    fi
+    say ""
+    say "== トンネル (状態 JSON) =="
+    if [ "$(id -u)" != "$ADMIN_UID" ]; then
+      say "root でないので読めない (${VAR} は root だけが読める)。sudo lovyanvpnctl status で実行する"
+      exit 4
+    fi
+    [ -x "$TOOL" ] || { say "$TOOL が無い"; exit 4; }
+    "$TOOL" status -var "$VAR" -launchd "$svc"
+    rc=$?
+    say ""
+    say "== 記録の末尾 (${LOG}) =="
+    if [ -f "$LOG" ]; then /usr/bin/tail -n 8 "$LOG" | /usr/bin/grep -v ' stats ' | /usr/bin/tail -n 6; else say "(まだ無い)"; fi
+    if [ -s "$VAR/launchd.log" ]; then
+      say ""
+      say "== 起動の失敗・異常終了の出力の末尾 (${VAR}/launchd.log) =="
+      /usr/bin/tail -n 5 "$VAR/launchd.log"
+      # このファイルは launchd が追記するだけで、大きさで切り替わらない。始められずに再起動を繰り返すと増え続ける
+      size="$(/usr/bin/stat -f %z "$VAR/launchd.log" 2>/dev/null || echo 0)"
+      if [ "$size" -gt "$LAUNCHD_LOG_WARN" ]; then
+        say "注意: ${VAR}/launchd.log が ${size} バイトある。原因 (上の行) を直してから、README の「launchd.log の扱い」の手順で空にする"
+      fi
+    fi
+    exit $rc
+    ;;
+  service-state)
+    # 試験用: launchctl print の出力を標準入力から読み、status が使う判定 (running:PID / notrunning) を出す
+    service_state
+    ;;
+  set-endpoints|set-listen)
+    # 値はちょうど 1 つ。中身の検査はバイナリが行う (ここでは直さない・削らない。そのまま 1 つの引数として渡す)
+    if [ "$CMD" = set-endpoints ]; then what="ホスト:ポート[,ホスト:ポート...]"; else what="ポート"; fi
+    [ $# -eq 1 ] || { RC=2 fail "使い方: lovyanvpnctl ${CMD} ${what} (値は 1 つ。空白を入れない)"; }
+    need_root
+    [ -x "$TOOL" ] || [ "$DRY" = 1 ] || { RC=2 fail "$TOOL が無い (導入されていない)"; }
+    run "$TOOL" "$CMD" -etc "$ETC" -- "$1"
+    exit $?
+    ;;
+  profiles)
+    # 読むだけ。status と同じく、root でなければ読めないことを伝えて終わる (終了コード 4 = 分からない)
+    [ $# -eq 0 ] || { RC=2 fail "使い方: lovyanvpnctl profiles"; }
+    if [ "$(id -u)" != "$ADMIN_UID" ]; then
+      say "root でないので読めない (${ETC} は root だけが読める)。sudo lovyanvpnctl profiles で実行する"
+      say "(動いているサービスが使っているプロファイルの名前と、在るものの名前の一覧は、${PREFIX}/pub/status.json の profile・profiles にある)"
+      exit 4
+    fi
+    [ -x "$TOOL" ] || { RC=2 fail "$TOOL が無い (導入されていない)"; }
+    "$TOOL" profiles -etc "$ETC"
+    exit $?
+    ;;
+  switch)
+    [ $# -eq 1 ] || { RC=2 fail "使い方: lovyanvpnctl switch 名前"; }
+    need_root
+    if [ "$DRY" = 1 ]; then
+      say "[dry-run] $TOOL switch -etc $ETC -- $1"
+      say "[dry-run] (切り替えたときだけ。ロード済みなら) $LAUNCHCTL kickstart -k $TARGET  (未ロードなら) 始めない"
+      exit 0
+    fi
+    [ -x "$TOOL" ] || { RC=2 fail "$TOOL が無い (導入されていない)"; }
+    # 切り替え (切り替え先の検査・active の書き換え・書いたあとの検査) はバイナリが行う。0 = 切り替えた /
+    # 3 = 既にそのプロファイルが有効 (何も変えていない) / それ以外 = 失敗。起動し直すのは、切り替えたときだけ
+    "$TOOL" switch -etc "$ETC" -- "$1"
+    rc=$?
+    case "$rc" in
+      0) ;;
+      3) say "起動し直さない (有効なプロファイルは変わっていない)"; exit 0 ;;
+      *) say "起動し直さない (切り替えていない)" >&2; exit "$rc" ;;
+    esac
+    if loaded; then
+      "$LAUNCHCTL" kickstart -k "$TARGET" || fail "有効なプロファイルは ${1} に切り替えたが、サービスを起動し直せない (sudo lovyanvpnctl restart をやり直す。それまでは、前のプロファイルで動いているか、止まっている)"
+      say "起動し直した。状態は sudo lovyanvpnctl status (接続まで数秒かかる)"
+    else
+      say "サービスはロードされていない (止めてある、またはまだ始めていない) ので、始めない。sudo lovyanvpnctl start で、プロファイル ${1} で始まる"
+    fi
+    ;;
+  add-profile|remove-profile)
+    [ $# -eq 1 ] || { RC=2 fail "使い方: lovyanvpnctl ${CMD} 名前"; }
+    need_root
+    [ -x "$TOOL" ] || [ "$DRY" = 1 ] || { RC=2 fail "$TOOL が無い (導入されていない)"; }
+    # add-profile の内容 (標準入力の JSON) は、そのままバイナリへ渡る。事前共有鍵を引数に書かない
+    run "$TOOL" "$CMD" -etc "$ETC" -- "$1"
+    exit $?
+    ;;
+  rename-profile)
+    [ $# -eq 2 ] || { RC=2 fail "使い方: lovyanvpnctl rename-profile 旧 新"; }
+    need_root
+    [ -x "$TOOL" ] || [ "$DRY" = 1 ] || { RC=2 fail "$TOOL が無い (導入されていない)"; }
+    run "$TOOL" "$CMD" -etc "$ETC" -- "$1" "$2"
+    exit $?
+    ;;
+  log)
+    need_root
+    n="${1:-50}"
+    case "$n" in ''|*[!0-9]*) RC=2 fail "行数は数字で指定する" ;; esac
+    [ -f "$LOG" ] || fail "$LOG がまだ無い"
+    /usr/bin/tail -n "$n" "$LOG"
+    ;;
+  *)
+    RC=2 fail "使い方: lovyanvpnctl [--dry-run] status|start|stop|restart|log [行数]|set-endpoints ホスト:ポート[,…]|set-listen ポート|profiles|switch 名前|add-profile 名前|remove-profile 名前|rename-profile 旧 新"
+    ;;
+esac
+exit 0
