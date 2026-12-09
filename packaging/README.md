@@ -489,12 +489,13 @@ sudo /usr/local/lovyanvpn/bin/lovyanvpnctl restart                              
 | `dataplane.read_error_count` `write_error_count` `reattach_count` `reattach_fail_count` | 読み取り・書き込みの失敗、BPF の付け直しの成功・失敗の回数 |
 | `endpoints` | **initiator だけ**: 設定の接続先の一覧 (設定に書いてある `ホスト:ポート` の文字列の配列。名前を引いた結果ではない)。responder には項目ごと無い (`stage1-14` から) |
 | `listen` | **responder だけ**: 設定の待ち受け (設定に書いてある文字列。既定は `:47800`)。initiator には項目ごと無い (`stage1-14` から) |
+| `mtu` `effective_mtu` | 起動時に読んだ設定 MTU と、現在適用中の実効 MTU (`stage1-22` から) |
 | `profile` | initiator の有効な名前、または responder の代表ピア名 |
 | `peers` | responder のピア一覧。名前、確立状態、エンドポイント、セッション経過、ハンドシェイク数、復帰回数、送信元照合での破棄数 |
 | `profiles` | 在るプロファイルの名前の一覧 (名前の順の、文字列の配列)。書くたびに調べ直す (`stage1-15` から) |
 
-`endpoints`・`listen` は、動いている `serve` が**起動時に読んだ値**。`lovyanvpnctl set-endpoints`・`set-listen` で設定を
-書き換えても、`restart` するまではここに現れない (「設定の書き換え」)。どちらも秘密ではない値として公開している
+`endpoints`・`listen`・`mtu` は、動いている `serve` が**起動時に読んだ値**。`lovyanvpnctl set-endpoints`・`set-listen`・`set-mtu` で設定を
+書き換えても、`restart` するまではここに現れない (「設定の書き換え」)。どれも秘密ではない値として公開している
 (相手の宛先は通信すれば経路上で見え、待ち受けのポートは外から調べられる)。設定のほかの項目は公開しない。
 
 `profile` は initiator では起動時に選んだ名前。responder では名前順で最初の接続中のピアを表し、全ピア未接続なら名前順の先頭を表す。`profiles` はディスク上の一覧なので、次の書き込みで追加・削除・改名を反映する。稼働中の `peers` のメンバーは再起動で更新される。名前変更の直後に `profile` が `profiles` に無いことがある。プロファイルの鍵と内側アドレスは公開しない。

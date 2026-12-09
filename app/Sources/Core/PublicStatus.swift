@@ -55,13 +55,26 @@ public struct PublicStatus: Decodable, Equatable {
     /// 型が違っていても、ほかの項目の読み取りは失敗させない (Settings.swift の Lenient)。
     public var endpoints: Lenient<[String]>?
     public var listen: Lenient<String>?
+    /// MTU の設定値と現在適用中の実効 MTU (stage1-22 以降)。表示・設定編集用。
+    public var mtu: Lenient<Int>?
+    public var effectiveMTU: Lenient<Int>?
+
+    public var mtuValue: Int? {
+        if case .value(let v)? = mtu, v > 0 { return v }
+        return nil
+    }
+    public var effectiveMTUValue: Int? {
+        if case .value(let v)? = effectiveMTU, v > 0 { return v }
+        return nil
+    }
     /// プロファイル (stage1-15 以降)。profile = 動いているサービスが起動時に読んだプロファイルの名前、
     /// profiles = 書いた時点で在るプロファイルの名前の一覧。表示用で、状態の判定には使わない (Profiles.swift)。
     public var profile: Lenient<String>?
     public var profiles: Lenient<[String]>?
 
     enum CodingKeys: String, CodingKey {
-        case schema, state, version, src, pid, role, established, peer, dataplane, endpoints, listen, profile, profiles
+        case schema, state, version, src, pid, role, established, peer, dataplane, endpoints, listen, mtu, profile, profiles
+        case effectiveMTU = "effective_mtu"
         case updatedAt = "updated_at"
         case intervalSec = "interval_sec"
         case sessionAgeSec = "session_age_sec"
@@ -308,6 +321,12 @@ public func panelRows(_ ev: Evaluation) -> [PanelRow] {
     guard let st = ev.status else { return [] }
     var rows: [PanelRow] = []
     rows.append(PanelRow(label: "役割", value: st.role ?? "?"))
+    if st.effectiveMTUValue != nil || st.mtuValue != nil {
+        let eff = st.effectiveMTUValue ?? st.mtuValue ?? 0
+        let cfg = st.mtuValue ?? 0
+        let val = (cfg > 0 && eff != cfg) ? "\(eff) (実効 / 上限 \(cfg))" : "\(eff)"
+        rows.append(PanelRow(label: "MTU", value: val))
+    }
     let peer = st.peer ?? ""
     rows.append(PanelRow(label: "相手", value: peer.isEmpty ? "(まだ無い)" : peer))
     if let age = st.sessionAgeSec {

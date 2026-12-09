@@ -630,7 +630,7 @@ func BenchmarkSealOpen1414(b *testing.B) {
 	cr := Config{Static: k2, PeerStatic: k.Public, PSK: psk}
 	hi, _ := ci.handshake()
 	hr, _ := cr.handshake()
-	m1, _, _, _ := hi.WriteMessage(nil, make([]byte, tsLen))
+	m1, _, _, _ := hi.WriteMessage(nil, make([]byte, initPayloadLen))
 	if _, _, _, err := hr.ReadMessage(nil, m1); err != nil {
 		b.Fatal(err)
 	}

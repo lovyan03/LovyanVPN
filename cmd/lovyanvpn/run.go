@@ -625,9 +625,11 @@ func runTunnel(l *config.Loaded, o runOpts) int {
 	defer conn.Close()
 
 	var (
-		dp    *dataPlane
-		extra func() string
-		down  = func() error { return nil }
+		dp        *dataPlane
+		extra     func() string
+		down      = func() error { return nil }
+		onMTU     func(int)
+		mtuDone   chan struct{}
 	)
 	if o.virtual {
 		ip, _, _ := net.ParseCIDR(l.HostCIDR)
@@ -670,13 +672,47 @@ func runTunnel(l *config.Loaded, o runOpts) int {
 		}
 		lk.carrier = dp
 		extra = func() string { return fmt.Sprintf("bpf_kdrop=%d %s", dp.kdrop(), dp.line()) }
+		mtuCh := make(chan int, 1)
+		mtuDone = make(chan struct{})
+		onMTU = func(mtu int) {
+			for {
+				select {
+				case mtuCh <- mtu:
+					return
+				default:
+					select {
+					case <-mtuCh:
+					default:
+					}
+				}
+			}
+		}
+		go func() {
+			defer close(mtuDone)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case mtu := <-mtuCh:
+					if err := lk.pair.SetMTU(mtu); err != nil {
+						logf("実効 MTU %d の反映に失敗: %v", mtu, err)
+					} else {
+						logf("feth MTU を更新: %s %s mtu=%d", l.HostIf, l.CarrierIf, mtu)
+					}
+				}
+			}
+		}()
 	}
 	// ここから先は、この実行が feth を持っている (他の実行は Create で止まる)。run では、受理時刻のファイルを
 	// 書くのはこの後だけなので、同じファイルへ書くプロセスは 1 つになる (serve は、これより前に状態ディレクトリの
 	// ロックを取っている → serve.go の lockVar)。
-	e, tr, running, err := startEngines(l, o, conn, dp)
+	e, tr, running, err := startEngines(l, o, conn, dp, onMTU)
 	if err != nil {
 		logf("トンネルを作れない: %v", err)
+		cancel()
+		if mtuDone != nil {
+			<-mtuDone
+		}
 		down()
 		return 1
 	}
@@ -702,6 +738,10 @@ func runTunnel(l *config.Loaded, o runOpts) int {
 	}
 	go statsLoop(ctx, e, o.statsEvery, extra)
 	e.Run(ctx)
+	cancel()
+	if mtuDone != nil {
+		<-mtuDone
+	}
 	logf("final established=%d %s %s %s", b2i(e.Established()), e.StatusLine(), e.St.Line(), extra())
 	rc := 0
 	if reason := dp.failed(); reason != "" {

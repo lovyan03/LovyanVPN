@@ -49,7 +49,7 @@ func peerStatePath(base string, l *config.Loaded) string {
 
 // Per-peer state follows the static key across renames. The old common floor
 // is a conservative minimum when a responder is first upgraded from one peer.
-func startEngines(l *config.Loaded, o runOpts, conn tunnel.Conn, dp *dataPlane) (*tunnel.Engine, *initTSTracker, []runningPeer, error) {
+func startEngines(l *config.Loaded, o runOpts, conn tunnel.Conn, dp *dataPlane, onMTU func(int)) (*tunnel.Engine, *initTSTracker, []runningPeer, error) {
 	if len(o.peers) < 2 {
 		path := o.statePath
 		if len(o.peers) == 1 && l.Role == config.RoleResponder {
@@ -59,6 +59,7 @@ func startEngines(l *config.Loaded, o runOpts, conn tunnel.Conn, dp *dataPlane) 
 			}
 		}
 		tc, tr := tunnelConfig(l, path)
+		tc.OnEffectiveMTU = onMTU
 		e, err := tunnel.New(tc, conn, dp, dp)
 		if err != nil || len(o.peers) == 0 || l.Role != config.RoleResponder {
 			return e, tr, nil, err
@@ -70,10 +71,13 @@ func startEngines(l *config.Loaded, o runOpts, conn tunnel.Conn, dp *dataPlane) 
 	floor, _, _ := loadInitTS(o.statePath, time.Now())
 	peers := make([]tunnel.ResponderPeer, 0, len(o.peers))
 	running := make([]runningPeer, 0, len(o.peers))
-	for _, p := range o.peers {
+	for i, p := range o.peers {
 		path := peerStatePath(o.statePath, p)
 		tc, tr := tunnelConfig(p, path)
 		tc.InitTSFloor = max(tc.InitTSFloor, floor)
+		if i == 0 {
+			tc.OnEffectiveMTU = onMTU
+		}
 		ip, _ := netip.ParseAddr(p.PeerIP)
 		mac, _ := config.MACs(p.PeerStatic)
 		peers = append(peers, tunnel.ResponderPeer{Config: tc, IP: ip, MAC: mac})

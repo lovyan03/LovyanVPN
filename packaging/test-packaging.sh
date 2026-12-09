@@ -58,8 +58,8 @@ mkcfg
 # 公開用の状態ファイルの項目 (許可リスト)。これ以外の項目が増えたら不合格にする (README の表と同じ並び)。
 # 役割ごとに、設定からの 1 項目が加わる: responder は listen、initiator は endpoints。
 # プロファイルの名前 (profile = 使っているもの、profiles = 在るものの一覧) は、役割によらず出る。
-PUB_KEYS_RESPONDER="dataplane established handshakes_ok interval_sec listen peer peers pid profile profiles role schema session_age_sec src state updated_at version wake_count"
-PUB_KEYS_INITIATOR="dataplane endpoints established handshakes_ok interval_sec peer pid profile profiles role schema session_age_sec src state updated_at version wake_count"
+PUB_KEYS_RESPONDER="dataplane effective_mtu established handshakes_ok interval_sec listen mtu peer peers pid profile profiles role schema session_age_sec src state updated_at version wake_count"
+PUB_KEYS_INITIATOR="dataplane effective_mtu endpoints established handshakes_ok interval_sec mtu peer pid profile profiles role schema session_age_sec src state updated_at version wake_count"
 PUB_PEER_KEYS="drop_overlay_source established handshakes_ok name peer session_age_sec wake_count"
 PUB_DP_KEYS="read_error_count reattach_count reattach_fail_count state write_error_count write_state"
 # keys 字下げ ファイル: その字下げの行にある項目名を、並べ替えて 1 行で出す (serve は 2 文字ずつ字下げして書く)。
@@ -613,11 +613,15 @@ PRINT
   expect "lovyanvpnctl: --dry-run set-endpoints" 0 "/usr/local/lovyanvpn/bin/lovyanvpn set-endpoints -etc /usr/local/lovyanvpn/etc -- a.example:47800,192.0.2.7:47800" \
     "$HERE/lovyanvpnctl" --dry-run set-endpoints a.example:47800,192.0.2.7:47800
   expect "lovyanvpnctl: --dry-run set-listen" 0 "/usr/local/lovyanvpn/bin/lovyanvpn set-listen -etc /usr/local/lovyanvpn/etc -- 47800" "$HERE/lovyanvpnctl" --dry-run set-listen 47800
+  expect "lovyanvpnctl: --dry-run set-mtu" 0 "/usr/local/lovyanvpn/bin/lovyanvpn set-mtu -etc /usr/local/lovyanvpn/etc -- 1200" "$HERE/lovyanvpnctl" --dry-run set-mtu 1200
   expect "lovyanvpnctl: set-endpoints は root が要る" 2 "root で実行する" "$HERE/lovyanvpnctl" set-endpoints a.example:47800
   expect "lovyanvpnctl: set-listen は root が要る" 2 "root で実行する" "$HERE/lovyanvpnctl" set-listen 47800
+  expect "lovyanvpnctl: set-mtu は root が要る" 2 "root で実行する" "$HERE/lovyanvpnctl" set-mtu 1200
   expect "lovyanvpnctl: set-endpoints に値が無い" 2 "使い方" "$HERE/lovyanvpnctl" set-endpoints
+  expect "lovyanvpnctl: set-mtu に値が無い" 2 "使い方" "$HERE/lovyanvpnctl" --dry-run set-mtu
   expect "lovyanvpnctl: set-endpoints に余分な引数" 2 "使い方" "$HERE/lovyanvpnctl" --dry-run set-endpoints a.example:47800 b.example:47800
   expect "lovyanvpnctl: set-listen に余分な引数" 2 "使い方" "$HERE/lovyanvpnctl" --dry-run set-listen 47800 47801
+  expect "lovyanvpnctl: set-mtu に余分な引数" 2 "使い方" "$HERE/lovyanvpnctl" --dry-run set-mtu 1200 1400
   # プロファイルのコマンド: 名前を 1 つの引数のままバイナリへ渡す。変えるものは root が要る。profiles は、root でなければ読めないと伝える
   expect "lovyanvpnctl: --dry-run switch (切り替えてから起動し直す)" 0 "/usr/local/lovyanvpn/bin/lovyanvpn switch -etc /usr/local/lovyanvpn/etc -- office" "$HERE/lovyanvpnctl" --dry-run switch office
   printf '%s' "$OUT" | /usr/bin/grep -qF "/bin/launchctl kickstart -k system/com.lovyan03.lovyanvpn" && ok "lovyanvpnctl: switch は、切り替えに続けて起動し直す" || ng "lovyanvpnctl: switch に再起動が無い" "$OUT"

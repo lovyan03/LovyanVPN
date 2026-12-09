@@ -30,7 +30,7 @@ extension CtlSetting {
     /// この適用が書き換える設定の種類。
     public var kind: SettingsKind {
         switch self {
-        case .endpoints: return .endpoints
+        case .endpoints, .mtu: return .endpoints
         case .listen: return .listen
         }
     }
@@ -120,6 +120,9 @@ public struct PendingSettings: Equatable {
             return list == v.items ? .same : .different
         case (.listen(let v), .listen(_, let port?)):
             return port == v.port ? .same : .different
+        case (.mtu(let v), _):
+            guard let cur = ev.status?.mtuValue else { return .unavailable }
+            return cur == v.mtu ? .same : .different
         default:
             return .unavailable // 項目が無い・読めない・役割が違う
         }
@@ -167,6 +170,7 @@ public struct PendingSettings: Equatable {
         switch setting {
         case .endpoints(let v): what = "\(whose)接続先: \(v.items.joined(separator: "、"))"
         case .listen(let v): what = "\(whose)待ち受けポート: \(v.port)"
+        case .mtu(let v): what = "\(whose)MTU: \(v.mtu)"
         }
         switch state(ev) {
         case .none:
@@ -192,6 +196,8 @@ public struct PendingSettings: Equatable {
                 return EditStart(kind: kind, basis: .saved, rows: v.items.map(splitEndpoint), port: "", profile: now)
             case .listen(let v):
                 return EditStart(kind: kind, basis: .saved, rows: [], port: String(v.port), profile: now)
+            case .mtu:
+                break
             }
         }
         switch (kind, info.content) {

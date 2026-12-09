@@ -670,9 +670,11 @@ type statusDoc struct {
 	HandshakesOK  uint64 `json:"handshakes_ok"` // 成立したハンドシェイクの数 (鍵世代の通し番号)
 	WakeCount     uint64 `json:"wake_count"`    // スリープからの復帰を検出した回数
 
-	HostIf    string `json:"host_if"`
-	CarrierIf string `json:"carrier_if"`
-	Overlay   string `json:"overlay"` // トンネル内の自機のアドレス
+	HostIf       string `json:"host_if"`
+	CarrierIf    string `json:"carrier_if"`
+	Overlay      string `json:"overlay"`                 // トンネル内の自機のアドレス
+	MTU          int    `json:"mtu,omitempty"`           // 起動時に読んだ設定 MTU
+	EffectiveMTU int    `json:"effective_mtu,omitempty"` // 現在適用中の実効 MTU
 
 	// DataPlane は搬送側 (feth + BPF) の読み書きの健全性。established とは別に見る: established が true でも、
 	// ここの state が ok でなければフレームを運べていない (古い版が書いた状態 JSON には無い項目)。
@@ -723,8 +725,10 @@ type publicStatusDoc struct {
 	// Endpoints は、initiator だけ: 設定の接続先の一覧 (設定に書いてある文字列のまま。解決した結果ではない)。
 	// Listen は、responder だけ: 設定の待ち受け (文字列のまま)。どちらも、この実行が起動時に読んだ値で、そのあとの
 	// 設定ファイルの書き換え (lovyanvpnctl set-endpoints / set-listen) は、起動し直すまでここに現れない。
-	Endpoints []string `json:"endpoints,omitempty"`
-	Listen    string   `json:"listen,omitempty"`
+	Endpoints    []string `json:"endpoints,omitempty"`
+	Listen       string   `json:"listen,omitempty"`
+	MTU          int      `json:"mtu,omitempty"`           // 起動時に読んだ設定 MTU
+	EffectiveMTU int      `json:"effective_mtu,omitempty"` // 現在適用中の実効 MTU
 
 	// Profile は、この実行が起動時に読んだ (使っている) プロファイルの名前。Endpoints・Listen は、このプロファイルの値。
 	// 有効なプロファイルの切り替え・名前の変更は、起動し直すまでここに現れない。
@@ -763,6 +767,7 @@ func publicStatus(d *statusDoc, f *config.File) publicStatusDoc {
 		Schema: publicStatusSchema, Version: d.Version, Src: d.Src, PID: d.PID, Role: d.Role, State: d.State,
 		UpdatedAt: d.UpdatedAt, IntervalSec: d.IntervalSec,
 		Established: d.Established, Peer: d.Peer, HandshakesOK: d.HandshakesOK, WakeCount: d.WakeCount,
+		MTU: d.MTU, EffectiveMTU: d.EffectiveMTU,
 		Profile: d.Profile,
 	}
 	for _, peer := range d.Peers {
@@ -836,6 +841,7 @@ func (w *statusWriter) doc(state, cleanupErr string) statusDoc {
 		UptimeSec:   int64(now.Sub(w.started).Seconds()),
 		Established: state == stateRunning && w.e.Established(), HandshakesOK: w.e.St.HsOK.Load(), WakeCount: w.e.St.Wake.Load(),
 		HostIf: w.l.HostIf, CarrierIf: w.l.CarrierIf, Overlay: w.l.HostCIDR,
+		MTU: w.l.MTU, EffectiveMTU: w.e.EffectiveMTU(),
 		InitTS: w.tr.doc(), Log: currentLogDoc(), Stats: w.e.St.Line(),
 	}
 	if w.l.Profile != "" { // 常駐用の設定 (プロファイル方式) で動いている
@@ -1196,6 +1202,17 @@ func formatStatus(d *statusDoc, now time.Time) string {
 	}
 	p("復帰の検出", "%d 回", d.WakeCount)
 	p("インターフェース", "%s (%s) / %s", d.HostIf, d.Overlay, d.CarrierIf)
+	if d.EffectiveMTU > 0 || d.MTU > 0 {
+		eff, cfgMTU := d.EffectiveMTU, d.MTU
+		if eff == 0 {
+			eff = cfgMTU
+		}
+		if cfgMTU > 0 && eff != cfgMTU {
+			p("MTU", "%d (実効 / 設定上限 %d)", eff, cfgMTU)
+		} else {
+			p("MTU", "%d", eff)
+		}
+	}
 	it := d.InitTS
 	if !it.Applicable {
 		p("受理時刻", "対象外 (initiator)")

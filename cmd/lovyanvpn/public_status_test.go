@@ -20,7 +20,7 @@ import (
 // 公開用の状態ファイルの項目 (許可リスト)。項目を足す・減らすときは、ここと README の表を一緒に直す。
 // pubKeys は役割によらない項目。役割ごとに、設定からの 1 項目が加わる (pubKeysFor)。
 var (
-	pubKeys   = []string{"dataplane", "established", "handshakes_ok", "interval_sec", "peer", "pid", "profile", "profiles", "role", "schema", "session_age_sec", "src", "state", "updated_at", "version", "wake_count"}
+	pubKeys   = []string{"dataplane", "effective_mtu", "established", "handshakes_ok", "interval_sec", "mtu", "peer", "pid", "profile", "profiles", "role", "schema", "session_age_sec", "src", "state", "updated_at", "version", "wake_count"}
 	pubDPKeys = []string{"read_error_count", "reattach_count", "reattach_fail_count", "state", "write_error_count", "write_state"}
 )
 

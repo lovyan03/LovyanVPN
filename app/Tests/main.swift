@@ -1706,6 +1706,29 @@ do {
     check(v.marked(.log) && v.carried == [.log: ["新しい失敗"]], "見ていない失敗: 見た写しは捨て、見ていない新しい失敗だけを残す", "\(v.carried)")
 }
 
+// ------------------------------------------------------------ MTU 検査と set-mtu 許可リスト
+do {
+    for good in ["576", "1200", "1280", "1400", "1500"] {
+        if case .success(let v) = validateMTU(good), v.argument == good {
+            check(true, "validateMTU(\(good)) 受理")
+            check(ctlArgsAllowed(["set-mtu", good]), "ctlArgsAllowed set-mtu \(good)")
+            check(CtlSetting.mtu(v).args == ["set-mtu", good], "CtlSetting.mtu.args(\(good))")
+        } else {
+            check(false, "validateMTU(\(good)) 受理")
+        }
+    }
+    for bad in ["", "575", "1501", "01400", "-1200", " 1200", "1200 ", "abc", "１２００"] {
+        if case .failure = validateMTU(bad) {
+            check(true, "validateMTU(\(bad)) 拒否")
+        } else {
+            check(false, "validateMTU(\(bad)) 拒否")
+        }
+        check(!ctlArgsAllowed(["set-mtu", bad]), "ctlArgsAllowed set-mtu \(bad) 拒否")
+    }
+    check(!ctlArgsAllowed(["set-mtu"]), "ctlArgsAllowed set-mtu 引数なし拒否")
+    check(!ctlArgsAllowed(["set-mtu", "1200", "1400"]), "ctlArgsAllowed set-mtu 引数過多拒否")
+}
+
 print("")
 print("結果: ok=\(okCount) FAIL=\(ngCount)")
 exit(ngCount == 0 ? 0 : 1)

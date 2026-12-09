@@ -37,11 +37,13 @@ public enum CtlAction: String, CaseIterable {
 public enum CtlSetting: Equatable {
     case endpoints(ValidatedEndpoints)
     case listen(ValidatedPort)
+    case mtu(ValidatedMTU)
 
     public var verb: String {
         switch self {
         case .endpoints: return "set-endpoints"
         case .listen: return "set-listen"
+        case .mtu: return "set-mtu"
         }
     }
 
@@ -50,6 +52,7 @@ public enum CtlSetting: Equatable {
         switch self {
         case .endpoints(let v): return [verb, v.argument]
         case .listen(let v): return [verb, v.argument]
+        case .mtu(let v): return [verb, v.argument]
         }
     }
 
@@ -57,6 +60,7 @@ public enum CtlSetting: Equatable {
         switch self {
         case .endpoints: return "接続先の適用"
         case .listen: return "待ち受けポートの適用"
+        case .mtu: return "MTU の適用"
         }
     }
 
@@ -64,6 +68,7 @@ public enum CtlSetting: Equatable {
         switch self {
         case .endpoints(let v): return "LovyanVPN が接続先の設定を書き換えます (\(v.items.count) 件)。反映は再起動後です。"
         case .listen(let v): return "LovyanVPN が待ち受けポートの設定を \(v.port) に書き換えます。反映は再起動後です。"
+        case .mtu(let v): return "LovyanVPN が MTU の設定を \(v.mtu) に書き換えます。反映は再起動後です。"
         }
     }
 }
@@ -87,6 +92,9 @@ public func ctlArgsAllowed(_ args: [String]) -> Bool {
         return v.argument == args[1]
     case "set-listen":
         guard args.count == 2, case .success(let v) = validateListenPort(args[1]) else { return false }
+        return v.argument == args[1]
+    case "set-mtu":
+        guard args.count == 2, case .success(let v) = validateMTU(args[1]) else { return false }
         return v.argument == args[1]
     case "switch", "add-profile", "remove-profile":
         guard args.count == 2, case .success(let v) = validateProfileName(args[1]) else { return false }

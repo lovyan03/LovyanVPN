@@ -14,6 +14,16 @@ import Foundation
 public let maxEndpoints = 16
 /// 接続先 1 件の長さの上限 (root 側の maxEndpointLen と同じ: DNS 名 253 + 「:」+ ポート 5 桁)。
 public let maxEndpointLen = 253 + 1 + 5
+/// 内側 MTU の許容範囲と既定値 (root 側 tunnel.MinMTU / MaxMTU / config.DefaultMTU と同じ)。
+public let minMTU = 576
+public let maxMTU = 1500
+public let defaultMTU = 1400
+/// 設定画面に出す MTU プリセット (値と用途の短い説明)。
+public let mtuPresets: [(mtu: Int, label: String)] = [
+    (1400, "標準"),
+    (1280, "Wi-Fi・PPPoE"),
+    (1200, "海外・狭MTU"),
+]
 
 /// 公開用の状態ファイルの、設定の 1 項目。型が違っていても、ファイル全体の読み取りは失敗させない
 /// (設定の項目が読めないことを理由に、状態の表示まで「確認できない」にしない)。
@@ -157,6 +167,37 @@ public struct ValidatedPort: Equatable {
     public var argument: String { String(port) }
 
     fileprivate init(port: Int) { self.port = port }
+}
+
+/// 検査を通った MTU (576〜1500)。作れるのは validateMTU だけ。
+public struct ValidatedMTU: Equatable {
+    public let mtu: Int
+    /// lovyanvpnctl set-mtu に渡す 1 つの引数。
+    public var argument: String { String(mtu) }
+
+    fileprivate init(mtu: Int) { self.mtu = mtu }
+}
+
+/// MTU を表す 10 進の整数 (576〜1500) だけを受ける。符号・空白・先頭の 0・ASCII の数字以外は受けない。
+public func parseMTUStrict(_ s: String) -> Int? {
+    let b = Array(s.utf8)
+    guard !b.isEmpty, b.count <= 4, b[0] != 0x30 else { return nil }
+    var n = 0
+    for c in b {
+        guard c >= 0x30, c <= 0x39 else { return nil }
+        n = n * 10 + Int(c - 0x30)
+    }
+    return (minMTU...maxMTU).contains(n) ? n : nil
+}
+
+/// 入力した MTU を検査する (576〜1500 の半角整数のみ)。
+public func validateMTU(_ s: String) -> Result<ValidatedMTU, SettingsRejection> {
+    if s.isEmpty { return .failure(SettingsRejection(reasons: ["MTU が空"])) }
+    if hasWhitespace(s) { return .failure(SettingsRejection(reasons: ["空白か改行が入っている (前後の空白も入れない)"])) }
+    guard let m = parseMTUStrict(s) else {
+        return .failure(SettingsRejection(reasons: ["MTU \"\(s)\" は \(minMTU)〜\(maxMTU) の整数でない (先頭の 0・符号・全角の数字は使えない)"]))
+    }
+    return .success(ValidatedMTU(mtu: m))
 }
 
 /// ポートを表す 10 進の整数 (1〜65535) だけを受ける。符号・空白・先頭の 0・ASCII の数字以外 (全角の数字など) は受けない。

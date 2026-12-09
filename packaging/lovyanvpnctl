@@ -169,9 +169,13 @@ case "$CMD" in
     # 試験用: launchctl print の出力を標準入力から読み、status が使う判定 (running:PID / notrunning) を出す
     service_state
     ;;
-  set-endpoints|set-listen)
+  set-endpoints|set-listen|set-mtu)
     # 値はちょうど 1 つ。中身の検査はバイナリが行う (ここでは直さない・削らない。そのまま 1 つの引数として渡す)
-    if [ "$CMD" = set-endpoints ]; then what="ホスト:ポート[,ホスト:ポート...]"; else what="ポート"; fi
+    case "$CMD" in
+      set-endpoints) what="ホスト:ポート[,ホスト:ポート...]" ;;
+      set-listen)    what="ポート" ;;
+      set-mtu)       what="MTU(576〜1500)" ;;
+    esac
     [ $# -eq 1 ] || { RC=2 fail "使い方: lovyanvpnctl ${CMD} ${what} (値は 1 つ。空白を入れない)"; }
     need_root
     [ -x "$TOOL" ] || [ "$DRY" = 1 ] || { RC=2 fail "$TOOL が無い (導入されていない)"; }
@@ -238,7 +242,7 @@ case "$CMD" in
     /usr/bin/tail -n "$n" "$LOG"
     ;;
   *)
-    RC=2 fail "使い方: lovyanvpnctl [--dry-run] status|start|stop|restart|log [行数]|set-endpoints ホスト:ポート[,…]|set-listen ポート|profiles|switch 名前|add-profile 名前|remove-profile 名前|rename-profile 旧 新"
+    RC=2 fail "使い方: lovyanvpnctl [--dry-run] status|start|stop|restart|log [行数]|set-endpoints ホスト:ポート[,…]|set-listen ポート|set-mtu MTU|profiles|switch 名前|add-profile 名前|remove-profile 名前|rename-profile 旧 新"
     ;;
 esac
 exit 0

@@ -44,7 +44,64 @@ struct SettingsSection: View {
             if let kind = model.draftKind {
                 editor(kind)
             }
+            if ev.status?.role == "initiator" {
+                Divider()
+                mtuSection(ev)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func mtuSection(_ ev: Evaluation) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("MTU (接続時の希望値)").font(.callout).bold()
+                Spacer()
+                if !model.editingMTU {
+                    Button("変更…") { model.beginEditMTU() }
+                        .controlSize(.small)
+                        .disabled(model.busy != nil || !model.editBlockNote.isEmpty)
+                }
+            }
+            if let curMTU = ev.status?.mtuValue {
+                let effMTU = ev.status?.effectiveMTUValue ?? curMTU
+                let mtuLabel = (effMTU != curMTU) ? "\(curMTU) (実効 \(effMTU))" : "\(curMTU)"
+                Text("現在の設定: \(mtuLabel)  — 接続先 (responder) と小さい方の MTU に自動で揃います。")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("現在の設定: 取得できない (旧版のサービス等。変更すると新しい値で保存されます)")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if !model.pendingMTUNote.isEmpty {
+                Text(model.pendingMTUNote).font(.caption).foregroundColor(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            if model.editingMTU {
+                HStack(spacing: 6) {
+                    ForEach(mtuPresets, id: \.mtu) { p in
+                        Button("\(p.mtu) \(p.label)") { model.selectMTUPreset(p.mtu) }
+                            .controlSize(.small)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text("MTU (\(minMTU)〜\(maxMTU))").font(.caption).foregroundColor(.secondary)
+                    TextField("1400", text: $model.draftMTU)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .frame(width: 72)
+                }
+                if !model.draftMTUErrors.isEmpty {
+                    Text("適用しない (入力を直す):\n" + model.draftMTUErrors.joined(separator: "\n"))
+                        .font(.caption).foregroundColor(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button("適用…") { model.applyMTU() }
+                    Button("取り消し") { model.cancelEditMTU() }
+                    Spacer()
+                }
+                .controlSize(.small)
+            }
+        }
+        .disabled(model.busy != nil)
     }
 
     @ViewBuilder

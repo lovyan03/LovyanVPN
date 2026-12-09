@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -208,6 +209,8 @@ type Pair struct {
 	runID   string          // この実行の識別子 (最初の Create で発行する)
 	self    ProcInfo        // この実行のプロセス (所有記録に書く)
 	pid     int             // テスト用: 0 なら os.Getpid()
+	mtuMu   sync.Mutex      // SetMTU の直列化
+	curMTU  int             // 現在適用中の MTU
 }
 
 func (p *Pair) sys() System {
@@ -339,6 +342,41 @@ func (p *Pair) Create() error {
 			p.created[s[0]] = true
 		}
 	}
+	p.mtuMu.Lock()
+	p.curMTU = p.MTU
+	p.mtuMu.Unlock()
+	return nil
+}
+
+// SetMTU は稼働中の feth の対の MTU を変更する (BPF は開いたまま維持される)。
+// 下げるときは Host → Carrier、上げるときは Carrier → Host の順に変える。
+// 2 本目で失敗した場合は 1 本目の巻き戻しを試み、curMTU を不定 (0) にして次回確実に両方へ再適用する。
+func (p *Pair) SetMTU(mtu int) error {
+	if mtu < 576 || mtu > 1500 {
+		return fmt.Errorf("mtu %d が範囲外 (576〜1500)", mtu)
+	}
+	p.mtuMu.Lock()
+	defer p.mtuMu.Unlock()
+	prev := p.curMTU
+	if prev == mtu {
+		return nil
+	}
+	first, second := p.Carrier, p.Host
+	if prev > 0 && mtu < prev {
+		first, second = p.Host, p.Carrier
+	}
+	s := fmt.Sprint(mtu)
+	if err := p.run(first, "mtu", s); err != nil {
+		return err
+	}
+	if err := p.run(second, "mtu", s); err != nil {
+		if prev >= 576 && prev <= 1500 {
+			_ = p.run(first, "mtu", fmt.Sprint(prev))
+		}
+		p.curMTU = 0
+		return err
+	}
+	p.curMTU = mtu
 	return nil
 }
 

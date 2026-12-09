@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// 応答 (76 バイト) は開始 (136 バイト) より短い: 送信元を偽った開始メッセージで、応答を増幅には使えない。
+// 応答 (78 バイト) は開始 (138 バイト) より短い: 送信元を偽った開始メッセージで、応答を増幅には使えない。
 const _ = uint(initLen - respLen)
 
 // readInit は代役の responder のソケットで開始メッセージを 1 通受け取る。
@@ -43,7 +43,7 @@ func goodResp(t *testing.T, w *world, init []byte) []byte {
 	out[0] = typeResp
 	be.PutUint32(out[4:], 0x01020304)
 	copy(out[8:12], init[4:8])
-	out, cs1, cs2, err := hs.WriteMessage(out, nil)
+	out, cs1, cs2, err := hs.WriteMessage(out, make([]byte, mtuLen))
 	if err != nil || cs1 == nil || cs2 == nil || len(out) != respNoiseEnd {
 		t.Fatalf("応答を作れない: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestNoiseStateIsNotReusableAfterDHError(t *testing.T) {
 		t.Fatal(err)
 	}
 	init := make([]byte, 8, initLen)
-	init, _, _, err = hs.WriteMessage(init, make([]byte, tsLen))
+	init, _, _, err = hs.WriteMessage(init, make([]byte, initPayloadLen))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestProbeSurvivesBadDHResponse(t *testing.T) {
 		out := make([]byte, 12, respLen)
 		out[0] = typeResp
 		copy(out[8:12], init[4:8])
-		out, _, _, _ = hs.WriteMessage(out, nil)
+		out, _, _, _ = hs.WriteMessage(out, make([]byte, mtuLen))
 		fake.WriteToUDP(sign(append(out, make([]byte, respMACLen)...)), from)
 	}()
 	good := Config{Static: w.ki, PeerStatic: w.kr.Public, PSK: w.psk}

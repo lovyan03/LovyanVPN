@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"lovyanvpn/internal/config"
+	"lovyanvpn/internal/tunnel"
 )
 
 // 常駐用の設定の書き換え (set-endpoints / set-listen)。lovyanvpnctl が root で呼ぶ。GUI の設定編集も、ここを通す。
@@ -61,15 +62,19 @@ func cmdSetConf(name string, args []string) int {
 	etc := fs.String("etc", "", "設定ディレクトリ (常駐用。管理者だけが読み書きできる場所)")
 	fs.Parse(args)
 	what := "ホスト:ポート[,ホスト:ポート...]"
-	if name == "set-listen" {
+	switch name {
+	case "set-listen":
 		what = "ポート"
+	case "set-mtu":
+		what = fmt.Sprintf("MTU(%d〜%d)", tunnel.MinMTU, tunnel.MaxMTU)
 	}
 	if *etc == "" || fs.NArg() != 1 {
 		fmt.Fprintf(os.Stderr, "usage: lovyanvpn %s -etc DIR %s\n", name, what)
 		return 2
 	}
 	var edit func(f *config.Profile) error
-	if name == "set-listen" {
+	switch name {
+	case "set-listen":
 		port, err := parsePort(fs.Arg(0))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v (何も変えていない)\n", name, err)
@@ -87,7 +92,20 @@ func cmdSetConf(name string, args []string) int {
 			f.Listen = net.JoinHostPort(host, strconv.Itoa(port))
 			return nil
 		}
-	} else {
+	case "set-mtu":
+		mtu, err := parseMTU(fs.Arg(0))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v (何も変えていない)\n", name, err)
+			return 2
+		}
+		edit = func(f *config.Profile) error {
+			if f.Role != config.RoleInitiator {
+				return fmt.Errorf("この設定の役割は %s。MTU の変更は %s 側で行う (%s は接続先の希望 MTU に自動追従する)", f.Role, config.RoleInitiator, config.RoleResponder)
+			}
+			f.MTU = mtu
+			return nil
+		}
+	default:
 		eps, err := parseEndpointList(fs.Arg(0))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v (何も変えていない)\n", name, err)
@@ -107,10 +125,18 @@ func cmdSetConf(name string, args []string) int {
 		return 1
 	}
 	show := func(f *config.Profile) string {
-		if name == "set-listen" {
+		switch name {
+		case "set-listen":
 			return f.Listen
+		case "set-mtu":
+			m := f.MTU
+			if m == 0 {
+				m = config.DefaultMTU
+			}
+			return strconv.Itoa(m)
+		default:
+			return strings.Join(f.Endpoints, ",")
 		}
-		return strings.Join(f.Endpoints, ",")
 	}
 	if ch.changed && ch.name == "" {
 		fmt.Printf("マシン共通の待ち受けを書き換えた: %s\n  前: %s\n  後: %s\n", ch.path, show(ch.old), show(ch.new))
@@ -141,6 +167,24 @@ func parsePort(s string) (int, error) {
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil || n < 1 || n > 65535 {
+		return 0, bad
+	}
+	return n, nil
+}
+
+// parseMTU は、MTU を表す 10 進の整数 (576〜1500) だけを受ける。符号・空白・先頭の 0・数字以外の文字は受けない。
+func parseMTU(s string) (int, error) {
+	bad := fmt.Errorf("MTU %q は %d〜%d の整数でない", s, tunnel.MinMTU, tunnel.MaxMTU)
+	if s == "" || len(s) > 4 || s[0] == '0' {
+		return 0, bad
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, bad
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < tunnel.MinMTU || n > tunnel.MaxMTU {
 		return 0, bad
 	}
 	return n, nil

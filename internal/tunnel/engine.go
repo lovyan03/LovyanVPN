@@ -47,8 +47,9 @@ type Config struct {
 	// Endpoints は initiator が開始メッセージを送る宛先の候補を返す (すぐ返ること。名前解決は呼び出し側が裏で行う)。
 	Endpoints func() []netip.AddrPort
 
-	MaxFrame int              // 運ぶ Ethernet フレームの最大長 (MTU + 14)
-	HostMAC  net.HardwareAddr // 自機のホスト側の MAC。nil でなければ、これが送信元のフレームだけ送り、相手からこれを名乗るフレームは入れない
+	MaxFrame   int              // 運ぶ Ethernet フレームの最大長 (MTU + 14)
+	DesiredMTU int              // initiator: 開始メッセージに載せる希望 MTU (0 = MaxFrame-EthHdrLen、範囲外なら 0=相手上限)。responder: 自機上限 MTU
+	HostMAC    net.HardwareAddr // 自機のホスト側の MAC。nil でなければ、これが送信元のフレームだけ送り、相手からこれを名乗るフレームは入れない
 
 	Keepalive   time.Duration // initiator: この時間なにも送っていなければ生存確認を送る
 	RekeyAfter  time.Duration // initiator: 鍵がこの時間たったら新しいハンドシェイクを始める
@@ -64,6 +65,10 @@ type Config struct {
 	// (保存できないことで正規の接続を止めない。失敗は記録に出す)。
 	InitTSFloor uint64
 	SaveInitTS  func(ts uint64) error
+
+	// responder: 認証済みセッションの昇格や期限切れで実効 MTU が変わったときに呼ぶ (省略可)。
+	// rxLoop / timerLoop から呼ばれるため、呼び出し側は重い I/O を同期実行せず非同期に反映すること。
+	OnEffectiveMTU func(mtu int)
 
 	Logf func(format string, args ...any)
 }
@@ -103,10 +108,33 @@ func (c *Config) validate() error {
 	if c.MaxFrame < EthHdrLen || c.MaxFrame > 9000 {
 		return fmt.Errorf("MaxFrame %d が範囲外", c.MaxFrame)
 	}
+	if c.DesiredMTU != 0 && (c.DesiredMTU < MinMTU || c.DesiredMTU > MaxMTU) {
+		return fmt.Errorf("DesiredMTU %d が範囲外 (%d〜%d)", c.DesiredMTU, MinMTU, MaxMTU)
+	}
+	if c.DesiredMTU != 0 && c.DesiredMTU > c.MaxFrame-EthHdrLen {
+		return fmt.Errorf("DesiredMTU %d が MaxFrame-EthHdrLen (%d) を超えている", c.DesiredMTU, c.MaxFrame-EthHdrLen)
+	}
 	if c.Initiator && c.Endpoints == nil {
 		return errors.New("initiator には宛先の候補が要る")
 	}
 	return nil
+}
+
+// baseMTU はこの設定の基準 MTU (DesiredMTU が指定されていればそれ、無ければ MaxFrame - EthHdrLen)。
+func (c *Config) baseMTU() int {
+	if c.DesiredMTU != 0 {
+		return c.DesiredMTU
+	}
+	return c.MaxFrame - EthHdrLen
+}
+
+// wireDesiredMTU は開始メッセージの暗号化ペイロードに載せる希望 MTU (範囲外なら 0 = 相手上限に従う)。
+func (c *Config) wireDesiredMTU() uint16 {
+	m := c.baseMTU()
+	if m < MinMTU || m > MaxMTU {
+		return 0
+	}
+	return uint16(m)
 }
 
 // PublicFromPrivate は Curve25519 の秘密鍵から公開鍵を計算する。
@@ -160,13 +188,14 @@ func (c *Config) respKey() ([]byte, error) { return respMACKey(c.PSK, c.responde
 // 違えば使わない。保証は「偽の応答が何通届いても、同じ試行への正しい応答は成立する」。
 // 作り直せなかった試行は hs == nil になり、応答を受け付けない (呼び出し側が試行ごと捨てて、次の開始で復帰する)。
 type initAttempt struct {
-	cfg  *Config
-	key  []byte   // 検証値の鍵
-	seed [32]byte // 一時鍵のもとになる乱数 (状態の作り直しに使う。成立したら消す)
-	idx  uint32
-	ts   uint64
-	msg  []byte                // 送る開始メッセージ (initLen バイト)
-	hs   *noise.HandshakeState // 1 通目を書き終えた状態。読み取りに失敗したものは残さない
+	cfg     *Config
+	key     []byte   // 検証値の鍵
+	seed    [32]byte // 一時鍵のもとになる乱数 (状態の作り直しに使う。成立したら消す)
+	idx     uint32
+	ts      uint64
+	msg     []byte                // 送る開始メッセージ (initLen バイト)
+	hs      *noise.HandshakeState // 1 通目を書き終えた状態。読み取りに失敗したものは残さない
+	peerMTU int                   // 応答から受け取った responder 側の実効 MTU (0 = 指定なし)
 }
 
 func (c *Config) newInitAttempt(key []byte, idx uint32, ts uint64) (*initAttempt, error) {
@@ -192,15 +221,16 @@ func (a *initAttempt) build() (*noise.HandshakeState, []byte, error) {
 	msg := make([]byte, 8, initLen)
 	msg[0] = typeInit
 	be.PutUint32(msg[4:], a.idx)
-	var tsb [tsLen]byte
-	be.PutUint64(tsb[:], a.ts)
-	if msg, _, _, err = hs.WriteMessage(msg, tsb[:]); err != nil {
+	var pl [initPayloadLen]byte
+	be.PutUint64(pl[:tsLen], a.ts)
+	be.PutUint16(pl[tsLen:], a.cfg.wireDesiredMTU())
+	if msg, _, _, err = hs.WriteMessage(msg, pl[:]); err != nil {
 		return nil, nil, err
 	}
 	if len(msg) != initNoiseEnd {
 		return nil, nil, fmt.Errorf("開始メッセージの長さ %d が想定外", len(msg))
 	}
-	msg = append(msg, tsb[:]...)
+	msg = append(msg, pl[:tsLen]...)
 	return hs, initMAC(msg, a.key, msg), nil
 }
 
@@ -210,11 +240,15 @@ func (a *initAttempt) readResp(m []byte) (cs1, cs2 *noise.CipherState, ok bool) 
 	if a.hs == nil {
 		return nil, nil, false
 	}
-	_, cs1, cs2, err := a.hs.ReadMessage(nil, m)
+	payload, cs1, cs2, err := a.hs.ReadMessage(nil, m)
 	a.hs = nil
-	if err == nil && cs1 != nil && cs2 != nil {
-		a.seed = [32]byte{}
-		return cs1, cs2, true
+	if err == nil && cs1 != nil && cs2 != nil && len(payload) == mtuLen {
+		mtu := int(be.Uint16(payload))
+		if mtu == 0 || (mtu >= MinMTU && mtu <= MaxMTU) {
+			a.peerMTU = mtu
+			a.seed = [32]byte{}
+			return cs1, cs2, true
+		}
 	}
 	if hs, msg, err := a.build(); err == nil && bytes.Equal(msg, a.msg) {
 		a.hs = hs
@@ -230,6 +264,9 @@ type session struct {
 	recv      noise.Cipher
 	sendCtr   atomic.Uint64
 	win       replayWindow // 受信ループだけが触る
+	rxAny     bool         // 受信ループだけが触る: この世代で 1 通でも認証済みデータを受けたか
+	rxMax     uint64       // 受信ループだけが触る: 認証済みデータの最大カウンタ
+	peerMTU   int          // responder: 認証済み開始メッセージで相手が要求した希望 MTU (0 = 指定なし)
 	created   int64        // 作った時点の単調時刻 (Engine.mono)
 }
 
@@ -269,6 +306,9 @@ type Stats struct {
 	Inj        atomic.Uint64 // 注入したフレーム
 	InjBytes   atomic.Uint64
 	InjErr     atomic.Uint64
+	RxUnique   atomic.Uint64 // 認証済みの一意なデータグラム数 (キープアライブ含む、acceptFrame 判定前)
+	RxGap      atomic.Uint64 // 最大カウンタの飛び (欠番の発生累計。未到達の近似値 = RxGap - RxReorder)
+	RxReorder  atomic.Uint64 // 順序入れ替わり・遅着で埋まった欠番数
 
 	HsInitTx     atomic.Uint64 // initiator: 開始メッセージを送った回数
 	HsInitRx     atomic.Uint64 // responder: 開始メッセージを受けた回数
@@ -290,9 +330,11 @@ type Stats struct {
 func (s *Stats) Line() string {
 	return fmt.Sprintf("bpf_rx=%d bpf_rx_bytes=%d drop_src=%d drop_txlen=%d tx_nosess=%d udp_tx=%d udp_tx_err=%d ka_tx=%d ka_rx=%d "+
 		"udp_rx=%d drop_len=%d drop_type=%d drop_index=%d drop_replay=%d drop_auth=%d drop_ptlen=%d drop_refl=%d inj=%d inj_bytes=%d inj_err=%d "+
+		"rx_unique=%d rx_gap=%d rx_reorder=%d "+
 		"hs_init_tx=%d hs_init_rx=%d hs_resp_tx=%d hs_ok=%d hs_rej_auth=%d hs_rej_key=%d hs_rej_replay=%d hs_rej_rate=%d hs_rej_mac=%d hs_rej_rmac=%d roam=%d wake=%d",
 		s.BpfRx.Load(), s.BpfRxBytes.Load(), s.DropSrc.Load(), s.DropTxLen.Load(), s.TxNoSession.Load(), s.UdpTx.Load(), s.UdpTxErr.Load(), s.KaTx.Load(), s.KaRx.Load(),
 		s.UdpRx.Load(), s.DropLen.Load(), s.DropType.Load(), s.DropIndex.Load(), s.DropReplay.Load(), s.DropAuth.Load(), s.DropPtLen.Load(), s.DropRefl.Load(), s.Inj.Load(), s.InjBytes.Load(), s.InjErr.Load(),
+		s.RxUnique.Load(), s.RxGap.Load(), s.RxReorder.Load(),
 		s.HsInitTx.Load(), s.HsInitRx.Load(), s.HsRespTx.Load(), s.HsOK.Load(), s.HsRejectAuth.Load(), s.HsRejectKey.Load(), s.HsRejectReplay.Load(), s.HsRejectRate.Load(), s.HsRejectMAC.Load(), s.HsRejectRespMAC.Load(), s.Roam.Load(), s.Wake.Load()) + s.measurementLine()
 }
 
@@ -348,6 +390,7 @@ type pendingHS struct {
 // Engine はトンネル 1 本。Run が返るまで、搬送側と UDP の間でフレームを運ぶ。
 type Engine struct {
 	group       *responderGroup
+	mtuGroup    *responderGroup
 	indexUsed   func(uint32) bool
 	acceptFrame func([]byte) bool
 	DropOverlay atomic.Uint64
@@ -363,6 +406,8 @@ type Engine struct {
 	next atomic.Pointer[session] // responder: 応答を返したが、相手のデータをまだ受けていない世代
 
 	endpoint atomic.Pointer[netip.AddrPort] // 相手の最新アドレス
+	effMTUMu sync.Mutex                     // 単一ピア applyEffectiveMTU の更新と通知の順序を揃える
+	effMTU   atomic.Int32                   // 現在適用中の実効 MTU
 
 	// 時計は 2 つを使い分ける。
 	//   - 単調時刻 (mono): このプロセスの中の経過時間で決まる判定の全部。鍵の寿命 (更新・使用停止)、古い世代の猶予、
@@ -419,10 +464,31 @@ func New(cfg Config, conn Conn, rd FrameReader, wr FrameWriter) (*Engine, error)
 		return nil, err
 	}
 	e := &Engine{cfg: cfg, conn: conn, rd: rd, wr: wr, initKey: key, respKey: rkey, start: time.Now(), wallNow: time.Now}
+	e.effMTU.Store(int32(cfg.baseMTU()))
 	if !cfg.Initiator {
 		e.lastInitTS = cfg.InitTSFloor
 	}
 	return e, nil
+}
+
+// EffectiveMTU は現在適用中の実効 MTU を返す。
+func (e *Engine) EffectiveMTU() int { return int(e.effMTU.Load()) }
+
+// applyEffectiveMTU は実効 MTU を更新し、変化があれば OnEffectiveMTU を呼ぶ (単一ピア responder および initiator 用)。
+func (e *Engine) applyEffectiveMTU(peerMTU int) {
+	e.effMTUMu.Lock()
+	defer e.effMTUMu.Unlock()
+	want := e.cfg.baseMTU()
+	if peerMTU >= MinMTU && peerMTU < want {
+		want = peerMTU
+	}
+	prev := int(e.effMTU.Swap(int32(want)))
+	if want != prev {
+		e.cfg.Logf("実効 MTU を変更: %d → %d (相手値=%d 自機上限=%d)", prev, want, peerMTU, e.cfg.baseMTU())
+		if e.cfg.OnEffectiveMTU != nil {
+			e.cfg.OnEffectiveMTU(want)
+		}
+	}
 }
 
 // mono は New からの経過時間 (ナノ秒、1 以上) を単調時刻で返す。壁時計の変更の影響を受けない。
@@ -714,7 +780,22 @@ func (e *Engine) handleData(b []byte, from netip.AddrPort, pt, ka []byte) {
 		return
 	}
 	// ここから先は認証済み。再生窓・鍵世代・相手アドレスは、認証を通ったパケットでだけ動かす。
-	_, newest := s.win.update(ctr)
+	ok, newest := s.win.update(ctr)
+	if ok {
+		e.St.RxUnique.Add(1)
+		if !newest {
+			e.St.RxReorder.Add(1)
+		} else {
+			if !s.rxAny {
+				if ctr > 0 {
+					e.St.RxGap.Add(ctr)
+				}
+			} else if ctr > s.rxMax+1 {
+				e.St.RxGap.Add(ctr - s.rxMax - 1)
+			}
+			s.rxAny, s.rxMax = true, ctr
+		}
+	}
 	if len(plain) != 0 && e.acceptFrame != nil && !e.acceptFrame(plain) {
 		// 照合で配送を拒んでも、認証済みの送信が届いたことは通常の AckDelay で知らせる。
 		// 配送できないことだけで initiator が応答の途絶と判断し、再鍵するのを防ぐ。
@@ -732,7 +813,12 @@ func (e *Engine) handleData(b []byte, from netip.AddrPort, pt, ka []byte) {
 			e.cur.Store(s)
 			e.next.Store(nil)
 			e.St.HsOK.Add(1)
-			e.cfg.Logf("handshake 完了 (responder) peer=%s 鍵世代=%d", from, e.St.HsOK.Load())
+			e.cfg.Logf("handshake 完了 (responder) peer=%s 鍵世代=%d 希望MTU=%d", from, e.St.HsOK.Load(), s.peerMTU)
+			if e.mtuGroup != nil {
+				e.mtuGroup.recomputeMTU()
+			} else {
+				e.applyEffectiveMTU(s.peerMTU)
+			}
 		}
 		// 相手のアドレスは、今の世代で認証を通った最新のパケットの送信元に追従する。
 		if s == e.cur.Load() && newest {
@@ -753,6 +839,10 @@ func (e *Engine) handleData(b []byte, from netip.AddrPort, pt, ka []byte) {
 		return
 	}
 	if len(plain) < EthHdrLen || len(plain) > e.cfg.MaxFrame {
+		e.St.DropPtLen.Add(1)
+		return
+	}
+	if eff := e.EffectiveMTU(); eff >= MinMTU && len(plain) > eff+EthHdrLen {
 		e.St.DropPtLen.Add(1)
 		return
 	}
@@ -779,8 +869,8 @@ func (e *Engine) handleData(b []byte, from netip.AddrPort, pt, ka []byte) {
 //
 // DH の計算より前に、状態を持たずに確かめられるものを先に確かめる: ①検証値 (事前共有鍵を持つ相手が作ったか)
 // ②時刻が前回受理したものより進んでいるか (このプロセスが受理したものの流し直しでないか)。どちらかで落ちたものには
-// 何も返さず、毎秒の枠も減らさない。応答を返すのは Noise の認証まで通った開始メッセージに対してだけで、応答 (76 バイト) は
-// 開始 (136 バイト) より短い。認証されるのは開始メッセージの中身で、届けた送信元ではない: 未受理の本物の写し
+// 何も返さず、毎秒の枠も減らさない。応答を返すのは Noise の認証まで通った開始メッセージに対してだけで、応答 (78 バイト) は
+// 開始 (138 バイト) より短い。認証されるのは開始メッセージの中身で、届けた送信元ではない: 未受理の本物の写し
 // (responder が止まっていた間に送られたものを含む) は、ここを通って枠を使い、応答が送信元へ返る
 // (wire.go 冒頭と hsPerSecond の説明を参照)。
 //
@@ -827,18 +917,31 @@ func (e *Engine) handleVerifiedInit(b []byte, from netip.AddrPort) {
 		}
 		return
 	}
-	// 時刻の正本は Noise が認証した中身。外に出ている写しと違えば受け付けない
+	// 時刻と希望 MTU の正本は Noise が認証した中身。外に出ている時刻の写しと違えば受け付けない
 	// (写しだけを進めた開始メッセージで、取り置いた 1 通目を通させない)。
-	if len(payload) != tsLen || be.Uint64(payload) != ts {
+	if len(payload) != initPayloadLen || be.Uint64(payload[:tsLen]) != ts {
 		e.St.HsRejectAuth.Add(1)
 		return
 	}
-	s := &session{localIdx: e.freshIndex(), remoteIdx: be.Uint32(b[4:]), created: now}
+	peerMTU := int(be.Uint16(payload[tsLen:]))
+	if peerMTU != 0 && (peerMTU < MinMTU || peerMTU > MaxMTU) {
+		e.St.HsRejectAuth.Add(1)
+		return
+	}
+	s := &session{localIdx: e.freshIndex(), remoteIdx: be.Uint32(b[4:]), peerMTU: peerMTU, created: now}
+	respMTU := e.cfg.baseMTU()
+	if peerMTU >= MinMTU && peerMTU < respMTU {
+		respMTU = peerMTU
+	}
+	var respPayload [mtuLen]byte
+	if respMTU >= MinMTU && respMTU <= MaxMTU {
+		be.PutUint16(respPayload[:], uint16(respMTU))
+	}
 	out := make([]byte, 12, respLen)
 	out[0] = typeResp
 	be.PutUint32(out[4:], s.localIdx)
 	be.PutUint32(out[8:], s.remoteIdx)
-	out, cs1, cs2, err := hs.WriteMessage(out, nil)
+	out, cs1, cs2, err := hs.WriteMessage(out, respPayload[:])
 	if err != nil || cs1 == nil || cs2 == nil {
 		e.cfg.Logf("handshake 応答の作成に失敗: %v", err)
 		return
@@ -933,7 +1036,7 @@ func (e *Engine) handleResp(b []byte, from netip.AddrPort, ka []byte) {
 	s := &session{localIdx: p.att.idx, remoteIdx: be.Uint32(b[4:]), created: now}
 	s.send, s.recv = cs1.Cipher(), cs2.Cipher()
 	rtt := time.Duration(now - p.sentAt)
-	attempt, reason := e.hsAttempt, e.hsReason
+	attempt, reason, respMTU := e.hsAttempt, e.hsReason, p.att.peerMTU
 	e.hs, e.hsAttempt = nil, 0
 	e.wakeHS, e.wakeNow = false, false // 復帰後の再接続が済んだ
 	e.prev.Store(e.cur.Load())
@@ -942,6 +1045,7 @@ func (e *Engine) handleResp(b []byte, from netip.AddrPort, ka []byte) {
 	e.awaitSince.Store(0)
 	e.lastRx.Store(now)
 	e.hsMu.Unlock()
+	e.applyEffectiveMTU(respMTU)
 	if fast, ok := e.conn.(fastUDPConn); ok {
 		_ = fast.ConnectPeer(from)
 	}
@@ -988,10 +1092,19 @@ func (e *Engine) timerLoop(ctx context.Context) {
 		}
 		if e.cfg.Initiator {
 			e.initiatorTick(now, ka)
-		} else if since := e.ackSince.Load(); since != 0 && now-since >= int64(e.cfg.AckDelay) {
-			// フレームを受け続けているのに返すものが無いとき、相手が「届いている」と分かるように空のデータを返す。
-			e.ackSince.Store(0) // 送れなくても (鍵世代が無い等) 刻みごとに繰り返さない
-			e.send(ka, nil)
+		} else {
+			if e.group != nil {
+				e.group.recomputeMTU()
+			} else if e.mtuGroup == nil {
+				if c := e.cur.Load(); c == nil || c.expired(now, e.cfg.RejectAfter) {
+					e.applyEffectiveMTU(0)
+				}
+			}
+			if since := e.ackSince.Load(); since != 0 && now-since >= int64(e.cfg.AckDelay) {
+				// フレームを受け続けているのに返すものが無いとき、相手が「届いている」と分かるように空のデータを返す。
+				e.ackSince.Store(0) // 送れなくても (鍵世代が無い等) 刻みごとに繰り返さない
+				e.send(ka, nil)
+			}
 		}
 	}
 }

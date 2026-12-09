@@ -46,6 +46,12 @@ final class AppModel: ObservableObject {
     private(set) var draftProfile: String?
     /// 適用が成功して、まだ反映を確認できていない値 (保存済みの値)。公開値 (evaluation) とは別に持つ (Core の Pending.swift)。
     @Published private(set) var pending = PendingSettings()
+    // MTU の編集 (initiator 専用。接続先編集とは独立して編集・反映待ち管理する)
+    @Published private(set) var editingMTU = false
+    @Published var draftMTU = ""
+    @Published private(set) var draftMTUErrors: [String] = []
+    private(set) var draftMTUProfile: String?
+    @Published private(set) var pendingMTU = PendingSettings()
     // プロファイル (Core の Profiles.swift)
     /// このアプリからの切り替えが成功して、まだ反映を確認できていない切り替え先。
     @Published private(set) var pendingSwitch = PendingSwitch()
@@ -98,6 +104,8 @@ final class AppModel: ObservableObject {
         // 編集中の内容 (draft*) には触れない。
         var p = pending
         if p.observe(ev) { pending = p }
+        var pm = pendingMTU
+        if pm.observe(ev) { pendingMTU = pm }
         // 切り替えの反映待ちの解消も、ここだけ (切り替えの完了より後に書かれた新しい running で、名前の一致を観測したとき)
         var sw = pendingSwitch
         sw.observe(ev)
@@ -305,6 +313,83 @@ final class AppModel: ObservableObject {
 
     /// 保存済みの値の案内 (反映待ちが無ければ空)。「まだ反映されていない」と「現在は確認できない」を分けて出す。
     var pendingNote: String { pending.note(evaluation) }
+    var pendingMTUNote: String { pendingMTU.note(evaluation) }
+
+    // ------------------------------------------------------------ MTU の編集 (initiator 専用)
+
+    func beginEditMTU() {
+        guard busy == nil, pendingSwitch.target == nil, evaluation.status?.role == "initiator" else { return }
+        draftMTUErrors = []
+        let now = publishedProfile(evaluation)
+        if case .mtu(let v)? = pendingMTU.saved, pendingMTU.profile == now {
+            draftMTU = String(v.mtu)
+        } else if let cur = evaluation.status?.mtuValue {
+            draftMTU = String(cur)
+        } else {
+            draftMTU = String(defaultMTU)
+        }
+        draftMTUProfile = now
+        editingMTU = true
+    }
+
+    func selectMTUPreset(_ mtu: Int) {
+        draftMTU = String(mtu)
+        draftMTUErrors = []
+    }
+
+    func cancelEditMTU() {
+        editingMTU = false
+        draftMTUProfile = nil
+        draftMTUErrors = []
+    }
+
+    func applyMTU() {
+        guard busy == nil, editingMTU else { return }
+        if !editBlockNote.isEmpty {
+            draftMTUErrors = [editBlockNote]
+            return
+        }
+        let target = draftMTUProfile
+        let now = publishedProfile(evaluation)
+        if now != target {
+            let was = target.map { "プロファイル \($0)" } ?? "プロファイルの項目が無い状態"
+            let cur = now.map { "プロファイル \($0)" } ?? "確認できない (公開用の状態に、プロファイルの名前が無い・読めない)"
+            draftMTUErrors = ["この編集は\(was)の値を元に始めたが、今は\(cur)。適用すると別のプロファイルを書き換えるおそれがあるので、適用しない (取り消して、編集し直す)"]
+            return
+        }
+        let validated: ValidatedMTU
+        switch validateMTU(draftMTU) {
+        case .failure(let r):
+            draftMTUErrors = r.reasons
+            return
+        case .success(let v):
+            validated = v
+        }
+        draftMTUErrors = []
+        let setting: CtlSetting = .mtu(validated)
+        beginOperation(setting.title, tab: .settings)
+        let runner = self.runner
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = runner.apply(setting)
+            DispatchQueue.main.async {
+                self.busy = nil
+                self.messageIsError = !r.ok && !r.cancelled
+                if r.ok {
+                    self.pendingMTU.recordApplied(setting, profile: target)
+                    self.editingMTU = false
+                    self.draftMTUProfile = nil
+                    self.message = "\(setting.title): 成功した。再起動すると反映されます (「状態」タブの「再起動」ボタン。自動では再起動しない)"
+                        + (r.output.isEmpty ? "" : "\n\(r.output)")
+                } else if r.cancelled {
+                    self.message = "\(setting.title): \(r.output)"
+                } else {
+                    self.message = "\(setting.title)に失敗した:\n\(r.output)"
+                }
+                self.resultArrived()
+                if r.ok { self.refresh() }
+            }
+        }
+    }
 
     // ------------------------------------------------------------ プロファイル (利用者がボタンを押したときだけ)
 
@@ -363,6 +448,10 @@ final class AppModel: ObservableObject {
                 note += "\n保存済みで未反映だった設定の案内は消した (切り替える前のプロファイルに保存した値。そのプロファイルには保存されている)"
             }
             self.pending.profileSwitched()
+            self.pendingMTU.profileSwitched()
+            self.editingMTU = false
+            self.draftMTUProfile = nil
+            self.draftMTUErrors = []
             return note
         })
     }

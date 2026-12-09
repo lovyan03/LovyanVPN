@@ -92,11 +92,14 @@ func DefaultDir() string {
 	return filepath.Join(home, ".lovyanvpn")
 }
 
+// DefaultMTU は既定のトンネル内側 MTU。
+const DefaultMTU = 1400
+
 func defaults(role string) File {
 	f := File{
 		Role: role, PrivateKeyFile: PrivateKeyName, PSKFile: PSKName,
 		KeepaliveSec: 25, RekeySec: 120, DeadSec: 5,
-		HostIf: "feth1100", CarrierIf: "feth1200", MTU: 1400,
+		HostIf: "feth1100", CarrierIf: "feth1200", MTU: DefaultMTU,
 		Endpoints: []string{},
 	}
 	if role == RoleResponder {

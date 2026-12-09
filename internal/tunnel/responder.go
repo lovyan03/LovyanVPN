@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 
 	"lovyanvpn/internal/pkt"
 )
@@ -17,9 +18,11 @@ type ResponderPeer struct {
 }
 
 type responderGroup struct {
-	local netip.Prefix
-	peers []*Engine
-	byIP  map[netip.Addr]*Engine
+	local  netip.Prefix
+	peers  []*Engine
+	byIP   map[netip.Addr]*Engine
+	mtuMu  sync.Mutex
+	effMTU int
 }
 
 // NewResponder runs separate sessions over one UDP socket and one frame device.
@@ -51,11 +54,43 @@ func NewResponder(peers []ResponderPeer, local netip.Prefix, conn Conn, rd Frame
 			return ok && src == p.IP && bytes.Equal(pkt.Src(f), p.MAC)
 		}
 		e.indexUsed = g.indexUsed
+		e.mtuGroup = g
 		g.byIP[p.IP] = e
 		g.peers = append(g.peers, e)
 	}
+	g.effMTU = g.peers[0].cfg.baseMTU()
 	g.peers[0].group = g
 	return g.peers, nil
+}
+
+// recomputeMTU calculates the effective MTU across all established peers
+// (minimum of base MTU and each established peer's desired MTU) and invokes
+// peers[0].cfg.OnEffectiveMTU when it changes.
+func (g *responderGroup) recomputeMTU() {
+	g.mtuMu.Lock()
+	defer g.mtuMu.Unlock()
+	base := g.peers[0].cfg.baseMTU()
+	want := base
+	for _, e := range g.peers {
+		if c := e.cur.Load(); c != nil && !c.expired(e.mono(), e.cfg.RejectAfter) {
+			if c.peerMTU >= MinMTU && c.peerMTU < want {
+				want = c.peerMTU
+			}
+		}
+	}
+	prev := g.effMTU
+	if want == prev {
+		return
+	}
+	g.effMTU = want
+	for _, e := range g.peers {
+		e.effMTU.Store(int32(want))
+	}
+	g.peers[0].cfg.Logf("実効 MTU を変更 (複数ピア): %d → %d (自機上限=%d)", prev, want, base)
+	// OnEffectiveMTU は非同期通知の契約のため、順序逆転を防ぐべく mtuMu 保持中に呼ぶ。
+	if g.peers[0].cfg.OnEffectiveMTU != nil {
+		g.peers[0].cfg.OnEffectiveMTU(want)
+	}
 }
 
 func (g *responderGroup) indexUsed(idx uint32) bool {

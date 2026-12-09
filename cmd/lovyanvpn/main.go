@@ -11,6 +11,7 @@
 //	status       serve が書いた状態 JSON を読んで表示する
 //	set-endpoints  有効なプロファイルの接続先を書き換える (initiator。lovyanvpnctl set-endpoints が root で呼ぶ。反映は再起動後)
 //	set-listen     有効なプロファイルの待ち受けのポートを書き換える (responder。lovyanvpnctl set-listen が root で呼ぶ。反映は再起動後)
+//	set-mtu        有効なプロファイルの MTU を書き換える (initiator。lovyanvpnctl set-mtu が root で呼ぶ。反映は再起動後)
 //	profiles       常駐用の設定のプロファイルの一覧と、有効なものを表示する
 //	switch         有効なプロファイルを切り替える (lovyanvpnctl switch が root で呼び、続けて再起動する)
 //	add-profile    プロファイルを足す (内容は標準入力の JSON)      remove-profile  プロファイルを消す
@@ -36,7 +37,7 @@ import (
 	"lovyanvpn/internal/perf"
 )
 
-const version = "stage1-21"
+const version = "stage1-22"
 
 // srcHash はビルド時に scripts/build.sh が埋めるソースのハッシュ (どのソースから作ったバイナリかを記録に残すため)。
 var srcHash = "unknown"
@@ -71,7 +72,7 @@ func logf(format string, args ...any) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: lovyanvpn keygen|setpeer|tune|pubkey|check|run|serve|vserve|status|set-endpoints|set-listen|profiles|switch|add-profile|remove-profile|rename-profile|migrate-profiles|pathcheck|vpeer|probe|reclaim|perf-server|perf-client|ctl-server|ctl-client|udp-flood|l2gen|pcapscan|version [flags]")
+		fmt.Fprintln(os.Stderr, "usage: lovyanvpn keygen|setpeer|tune|pubkey|check|run|serve|vserve|status|set-endpoints|set-listen|set-mtu|profiles|switch|add-profile|remove-profile|rename-profile|migrate-profiles|pathcheck|vpeer|probe|reclaim|perf-server|perf-client|ctl-server|ctl-client|udp-flood|l2gen|pcapscan|version [flags]")
 		os.Exit(2)
 	}
 	perf.Logf = logf
@@ -96,7 +97,7 @@ func main() {
 		rc = cmdServe(args, true)
 	case "status":
 		rc = cmdStatus(args)
-	case "set-endpoints", "set-listen":
+	case "set-endpoints", "set-listen", "set-mtu":
 		rc = cmdSetConf(os.Args[1], args)
 	case "profiles", "switch", "add-profile", "remove-profile", "rename-profile", "migrate-profiles":
 		rc = cmdProfile(os.Args[1], args)

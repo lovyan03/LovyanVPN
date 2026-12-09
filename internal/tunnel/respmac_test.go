@@ -142,7 +142,7 @@ func TestResponderAppendsResponseMAC(t *testing.T) {
 			resp = d
 		}
 	}
-	if len(resp) != respLen || respLen != 76 || respNoiseEnd != 60 {
+	if len(resp) != respLen || respLen != 78 || respNoiseEnd != 62 {
 		t.Fatalf("応答の長さ %d (respLen=%d)", len(resp), respLen)
 	}
 	rkey, _ := respMACKey(w.psk, w.kr.Public)
@@ -185,7 +185,7 @@ func TestProbeIgnoresResponsesWithoutMAC(t *testing.T) {
 			out := make([]byte, 12, respLen)
 			out[0] = typeResp
 			copy(out[8:12], buf[4:8])
-			out, _, _, _ = hs.WriteMessage(out, nil)
+			out, _, _, _ = hs.WriteMessage(out, make([]byte, mtuLen))
 			fake.WriteToUDP(append(out, make([]byte, respMACLen)...), from) // Noise としては正しいが、検証値が無い
 		}
 	}()
