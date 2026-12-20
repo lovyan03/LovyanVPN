@@ -66,6 +66,63 @@ final class AppModel: ObservableObject {
         didSet { defaults?.set(airPlayLinkEnabled, forKey: Self.airPlayLinkKey) }
     }
 
+    // リモートマイク連携 (Core の RemoteMic.swift / RemoteMicEngine.swift)。既定オフ。
+    static let remoteMicTargetIPKey = "remoteMicTargetIP"
+    static let remoteMicSampleRateKey = "remoteMicSampleRate"
+    static let remoteMicVoiceProcKey = "remoteMicVoiceProcessing"
+    static let remoteMicDeviceUIDKey = "remoteMicDeviceUID"
+    static let remoteMicAutoReceiveKey = "remoteMicAutoReceive"
+    static let remoteMicAutoStopKey = "remoteMicAutoStop"
+    static let remoteMicHotKeyEnabledKey = "remoteMicHotKeyEnabled"
+    @Published private(set) var remoteMicState: RemoteMicRuntimeState = .idle
+    @Published private(set) var remoteMicActive: Bool = false
+    @Published private(set) var remoteMicStandby: Bool = false
+    @Published private(set) var remoteMicExternalDemand: Bool = false
+    @Published private(set) var remoteMicPeerStandby: Bool = false
+    @Published private(set) var remoteMicLevel: Float = 0.0
+    @Published private(set) var remoteMicMuted: Bool = false
+    @Published private(set) var remoteMicDetail: String = ""
+    @Published private(set) var remoteMicKeyFingerprint: String? = nil
+    @Published private(set) var remoteMicDevices: [AudioOutputDeviceInfo] = []
+    @Published var remoteMicTargetIP: String {
+        didSet { defaults?.set(remoteMicTargetIP, forKey: Self.remoteMicTargetIPKey) }
+    }
+    @Published var remoteMicSampleRate: UInt32 {
+        didSet { defaults?.set(Int(remoteMicSampleRate), forKey: Self.remoteMicSampleRateKey) }
+    }
+    @Published var remoteMicVoiceProcessing: Bool {
+        didSet { defaults?.set(remoteMicVoiceProcessing, forKey: Self.remoteMicVoiceProcKey) }
+    }
+    @Published var remoteMicDeviceUID: String {
+        didSet { defaults?.set(remoteMicDeviceUID, forKey: Self.remoteMicDeviceUIDKey) }
+    }
+    @Published var remoteMicAutoReceive: Bool {
+        didSet {
+            defaults?.set(remoteMicAutoReceive, forKey: Self.remoteMicAutoReceiveKey)
+            if remoteMicAutoReceive {
+                userStoppedReceiverForPID = nil
+                maybeAutoStartReceiver()
+            }
+        }
+    }
+    @Published var remoteMicAutoStop: Bool {
+        didSet { defaults?.set(remoteMicAutoStop, forKey: Self.remoteMicAutoStopKey) }
+    }
+    @Published var remoteMicHotKeyEnabled: Bool {
+        didSet { defaults?.set(remoteMicHotKeyEnabled, forKey: Self.remoteMicHotKeyEnabledKey) }
+    }
+    var isRemoteMicRunning: Bool { remoteMicActive || remoteMicStandby }
+    var isRemoteMicKeySet: Bool { remoteMicKeyFingerprint != nil }
+    var isRemoteMicAdminMode: Bool { runner.mode == .admin }
+    private let micSender = RemoteMicSender()
+    private let micReceiver = RemoteMicReceiver()
+    private var remoteMicKey: RemoteMicKey? = nil
+    private var remoteMicStartedRole: String? = nil
+    private var remoteMicStartedPID: Int? = nil
+    private var userStoppedReceiverForPID: Int? = nil
+    private var sleepObserver: NSObjectProtocol?
+    private var lockObserver: NSObjectProtocol?
+
     let statusPath: String
     let airPlayPlistPath: String
     private let runner: CtlRunner
@@ -87,7 +144,41 @@ final class AppModel: ObservableObject {
         evaluation = evaluate(readStatusSource(path: options.statusPath), now: Date())
         airPlaySetting = readAirPlaySetting(path: options.airPlayPlistPath)
         airPlayLinkEnabled = initialAirPlayLinkEnabled ?? (resolvedDefaults?.bool(forKey: Self.airPlayLinkKey) ?? false)
+        remoteMicTargetIP = resolvedDefaults?.string(forKey: Self.remoteMicTargetIPKey) ?? ""
+        let savedSR = resolvedDefaults?.integer(forKey: Self.remoteMicSampleRateKey) ?? 0
+        if let u = UInt32(exactly: savedSR), RemoteMicConstants.supportedSampleRates.contains(u) {
+            remoteMicSampleRate = u
+        } else {
+            remoteMicSampleRate = RemoteMicConstants.defaultSampleRate
+        }
+        if let d = resolvedDefaults, d.object(forKey: Self.remoteMicVoiceProcKey) != nil {
+            remoteMicVoiceProcessing = d.bool(forKey: Self.remoteMicVoiceProcKey)
+        } else {
+            remoteMicVoiceProcessing = true
+        }
+        remoteMicDeviceUID = resolvedDefaults?.string(forKey: Self.remoteMicDeviceUIDKey) ?? RemoteMicConstants.defaultVirtualDeviceUID
+        remoteMicAutoReceive = resolvedDefaults?.bool(forKey: Self.remoteMicAutoReceiveKey) ?? false
+        if let d = resolvedDefaults, d.object(forKey: Self.remoteMicAutoStopKey) != nil {
+            remoteMicAutoStop = d.bool(forKey: Self.remoteMicAutoStopKey)
+        } else {
+            remoteMicAutoStop = true
+        }
+        remoteMicHotKeyEnabled = resolvedDefaults?.bool(forKey: Self.remoteMicHotKeyEnabledKey) ?? false
+        if options.runner.mode == .admin {
+            if let k = RemoteMicKeyStore.load() {
+                remoteMicKey = k
+                remoteMicKeyFingerprint = String(k.hexString.prefix(8))
+            }
+            remoteMicDevices = RemoteMicAudioDevices.listVirtualLoopbackDevices()
+            setupRemoteMicCallbacks()
+            maybeAutoStartReceiver()
+        }
         refreshLogin(note: "")
+    }
+
+    deinit {
+        if let o = sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        if let o = lockObserver { DistributedNotificationCenter.default().removeObserver(o) }
     }
 
     func start() {
@@ -114,6 +205,15 @@ final class AppModel: ObservableObject {
         // AirPlay の設定値 (小さいローカルのファイル)。読むだけで、ここから設定を書き換えることはしない
         let ap = readAirPlaySetting(path: airPlayPlistPath)
         if ap != airPlaySetting { airPlaySetting = ap }
+        // VPN が接続中でなくなった場合、または役割・デーモン PID が変わった場合、稼働中・待機中のリモートマイクを即座に自動停止
+        if remoteMicActive || remoteMicStandby {
+            let roleChanged = (remoteMicStartedRole != nil && ev.status?.role != remoteMicStartedRole)
+            let pidChanged = (remoteMicStartedPID != nil && ev.status?.pid != remoteMicStartedPID)
+            if !remoteMicAllowedByVPN(ev) || roleChanged || pidChanged {
+                stopRemoteMic(reason: .vpnDisconnected, detail: "VPN 状態または役割が変わったためリモートマイクを停止しました")
+            }
+        }
+        maybeAutoStartReceiver()
     }
 
     // ------------------------------------------------------------ 結果の出し先と、見ていない失敗
@@ -629,5 +729,268 @@ final class AppModel: ObservableObject {
         let text = loginItemNote(state, note: note)
         if state != loginState { loginState = state }
         if text != loginNote { loginNote = text }
+    }
+
+    // ------------------------------------------------------------ リモートマイク連携
+
+    private func setupRemoteMicCallbacks() {
+        micSender.onUpdate = { [weak self] st in
+            guard let self else { return }
+            self.remoteMicState = st.state
+            self.remoteMicActive = (st.state == .connecting || st.state == .active)
+            self.remoteMicStandby = (st.state == .standby)
+            self.remoteMicLevel = st.inputLevel
+            self.remoteMicMuted = st.muted
+            if case .error(let msg) = st.state {
+                self.remoteMicDetail = msg
+            } else {
+                self.remoteMicDetail = st.detail
+            }
+        }
+        micReceiver.onUpdate = { [weak self] st in
+            guard let self else { return }
+            self.remoteMicState = st.state
+            self.remoteMicActive = (st.state == .active)
+            self.remoteMicStandby = (st.state == .standby)
+            self.remoteMicExternalDemand = st.externalInputActive
+            self.remoteMicPeerStandby = st.peerStandbyConnected
+            self.remoteMicLevel = st.outputLevel
+            if case .error(let msg) = st.state {
+                self.remoteMicDetail = msg
+            } else {
+                self.remoteMicDetail = st.detail
+            }
+        }
+        // スリープ・画面ロック時は送信側マイクと自動連動待機を即座に解放する (自動再開しない)
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.micSender.isRunning else { return }
+            self.stopRemoteMic(reason: .sleepOrWake, detail: "スリープのためマイク送信・待機を停止しました")
+        }
+        lockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.micSender.isRunning else { return }
+            self.stopRemoteMic(reason: .screenLocked, detail: "画面ロックのためマイク送信・待機を停止しました")
+        }
+    }
+
+    private func maybeAutoStartReceiver() {
+        guard runner.mode == .admin,
+              remoteMicAutoReceive,
+              evaluation.status?.role == "responder",
+              remoteMicAllowedByVPN(evaluation),
+              remoteMicKey != nil,
+              !remoteMicActive,
+              !remoteMicStandby else { return }
+        if case .error = remoteMicState { return }
+        if let stoppedPID = userStoppedReceiverForPID, stoppedPID == evaluation.status?.pid {
+            return
+        }
+        refreshRemoteMicDevices()
+        guard remoteMicDevices.contains(where: { $0.uid == remoteMicDeviceUID }) else { return }
+        startRemoteMic()
+    }
+
+    func refreshRemoteMicDevices() {
+        // 仮想デバイスのみ列挙。保存済み UID が見つからない場合でも勝手に別機器へ差し替えない。
+        remoteMicDevices = RemoteMicAudioDevices.listVirtualLoopbackDevices()
+    }
+
+    /// 共有鍵を新規生成して Keychain へ保存し、成功時のみコピー用の hex 文字列を返す。
+    @discardableResult
+    func generateRemoteMicKey() -> String? {
+        guard runner.mode == .admin else {
+            remoteMicDetail = "テストモードでは共有鍵を保存できません"
+            return nil
+        }
+        guard !isRemoteMicRunning else {
+            remoteMicDetail = "稼働中・待機中は共有鍵を変更できません (先に停止してください)"
+            return nil
+        }
+        let key = RemoteMicKey.generate()
+        guard RemoteMicKeyStore.save(key) else {
+            remoteMicDetail = "共有鍵をファイルへ保存できませんでした"
+            return nil
+        }
+        remoteMicKey = key
+        remoteMicKeyFingerprint = String(key.hexString.prefix(8))
+        remoteMicDetail = "新しい共有鍵を生成・保存しました (相手の Mac にも同じ鍵を登録してください)"
+        return key.hexString
+    }
+
+    /// 貼り付けた 64 文字 hex の共有鍵を検証・保存する。
+    func saveRemoteMicKey(hex: String) -> Bool {
+        guard runner.mode == .admin else {
+            remoteMicDetail = "テストモードでは共有鍵を保存できません"
+            return false
+        }
+        guard !isRemoteMicRunning else {
+            remoteMicDetail = "稼働中・待機中は共有鍵を変更できません (先に停止してください)"
+            return false
+        }
+        guard let key = RemoteMicKey(hex: hex) else {
+            remoteMicDetail = "共有鍵は 64 文字の 16 進数 (32 バイト) で入力してください"
+            return false
+        }
+        guard RemoteMicKeyStore.save(key) else {
+            remoteMicDetail = "共有鍵をファイルへ保存できませんでした"
+            return false
+        }
+        remoteMicKey = key
+        remoteMicKeyFingerprint = String(key.hexString.prefix(8))
+        remoteMicDetail = "共有鍵を保存しました (先頭: \(remoteMicKeyFingerprint ?? ""))"
+        return true
+    }
+
+    func currentRemoteMicKeyHex() -> String? {
+        remoteMicKey?.hexString
+    }
+
+    func resolvedRemoteMicTargetIP() -> String {
+        let trimmed = remoteMicTargetIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return discoverTunnelIPv4s().first?.defaultResponderIP ?? "10.99.1.1"
+    }
+
+    func startRemoteMic() {
+        guard runner.mode == .admin else {
+            remoteMicState = .error("テストモードではリモートマイクを開始できません")
+            remoteMicDetail = "テストモードではリモートマイクを開始できません"
+            return
+        }
+        guard remoteMicAllowedByVPN(evaluation) else {
+            remoteMicState = .error("VPN が接続中ではないため開始できません")
+            remoteMicDetail = "VPN が接続中ではないため開始できません"
+            return
+        }
+        guard let key = remoteMicKey else {
+            remoteMicState = .error("先に共有鍵を生成または登録してください")
+            remoteMicDetail = "先に共有鍵を生成または登録してください"
+            return
+        }
+        let role = evaluation.status?.role ?? ""
+        guard role == "responder" || role == "initiator" else {
+            let msg = "VPN の役割 (initiator/responder) を確認できないため開始できません"
+            remoteMicState = .error(msg)
+            remoteMicDetail = msg
+            return
+        }
+        remoteMicStartedRole = role
+        remoteMicStartedPID = evaluation.status?.pid
+        if role == "responder" {
+            userStoppedReceiverForPID = nil
+            refreshRemoteMicDevices()
+            guard remoteMicDevices.contains(where: { $0.uid == remoteMicDeviceUID }) else {
+                let msg = "選択中の仮想マイク (\(remoteMicDeviceUID)) が見つかりません。ドライバ導入または出力先を選択してください"
+                remoteMicState = .error(msg)
+                remoteMicDetail = msg
+                return
+            }
+            micReceiver.start(deviceUID: remoteMicDeviceUID, port: RemoteMicConstants.defaultPort, key: key)
+        } else {
+            let target = resolvedRemoteMicTargetIP()
+            micSender.start(
+                targetIP: target,
+                port: RemoteMicConstants.defaultPort,
+                key: key,
+                sampleRate: remoteMicSampleRate,
+                voiceProcessing: remoteMicVoiceProcessing,
+                autoStopOnDemandEnd: remoteMicAutoStop
+            )
+        }
+    }
+
+    /// 送信側 (initiator) で自動連動待機モードに入る。接続先 (responder) 側で外部アプリが仮想マイクを開いたときだけ自動録音する。
+    func startRemoteMicStandby() {
+        guard runner.mode == .admin else {
+            remoteMicState = .error("テストモードでは自動連動待機を開始できません")
+            remoteMicDetail = "テストモードでは自動連動待機を開始できません"
+            return
+        }
+        guard remoteMicAllowedByVPN(evaluation) else {
+            remoteMicState = .error("VPN が接続中ではないため開始できません")
+            remoteMicDetail = "VPN が接続中ではないため開始できません"
+            return
+        }
+        guard let key = remoteMicKey else {
+            remoteMicState = .error("先に共有鍵を生成または登録してください")
+            remoteMicDetail = "先に共有鍵を生成または登録してください"
+            return
+        }
+        guard evaluation.status?.role == "initiator" else {
+            let msg = "自動連動待機は接続元 (initiator) でのみ利用できます"
+            remoteMicState = .error(msg)
+            remoteMicDetail = msg
+            return
+        }
+        remoteMicStartedRole = "initiator"
+        remoteMicStartedPID = evaluation.status?.pid
+        let target = resolvedRemoteMicTargetIP()
+        micSender.startStandby(
+            targetIP: target,
+            port: RemoteMicConstants.defaultPort,
+            key: key,
+            sampleRate: remoteMicSampleRate,
+            voiceProcessing: remoteMicVoiceProcessing
+        )
+    }
+
+    /// メニューバー右クリック / グローバルショートカット用のワンアクション切替。
+    func toggleRemoteMicQuick() {
+        if evaluation.status?.role == "responder" {
+            if isRemoteMicRunning {
+                stopRemoteMic()
+            } else {
+                startRemoteMic()
+            }
+        } else {
+            if remoteMicActive {
+                stopRemoteMic()
+            } else {
+                startRemoteMic()
+            }
+        }
+    }
+
+    /// 送信側 (initiator) の自動連動待機オン・オフをワンアクションで切り替える。
+    func toggleRemoteMicStandbyQuick() {
+        if remoteMicStandby || remoteMicActive {
+            stopRemoteMic()
+        } else {
+            startRemoteMicStandby()
+        }
+    }
+
+    func stopRemoteMic(reason: RemoteMicByeReason = .userStop, detail: String = "") {
+        if reason == .userStop && evaluation.status?.role == "responder" {
+            userStoppedReceiverForPID = evaluation.status?.pid
+        }
+        var stopping = false
+        if micSender.isRunning {
+            stopping = true
+            micSender.stop(reason: reason, notifyPeer: true, detail: detail)
+        }
+        if micReceiver.isRunning {
+            stopping = true
+            micReceiver.stop(reason: reason, notifyPeer: true, detail: detail)
+        }
+        // 非同期停止中はコールバック完了まで状態を維持する (実機解放前に MIC 表示を消さない)
+        if !stopping {
+            remoteMicState = .idle
+            remoteMicActive = false
+            remoteMicStandby = false
+            remoteMicExternalDemand = false
+            remoteMicPeerStandby = false
+            remoteMicLevel = 0
+            if !detail.isEmpty { remoteMicDetail = detail }
+        }
+    }
+
+    func toggleRemoteMicMute() {
+        let next = !remoteMicMuted
+        micSender.setMuted(next)
+        remoteMicMuted = next
     }
 }

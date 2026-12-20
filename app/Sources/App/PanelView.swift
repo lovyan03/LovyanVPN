@@ -75,6 +75,7 @@ struct PanelTabContent: View {
         case .health: HealthSection(model: model)
         case .controls: ControlsSection(model: model)
         case .airPlay: AirPlaySection(model: model)
+        case .remoteMic: RemoteMicSection(model: model)
         case .profiles: ProfilesSection(model: model)
         case .settings:
             VStack(alignment: .leading, spacing: 6) {

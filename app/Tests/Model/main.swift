@@ -1016,6 +1016,34 @@ do {
     try? FileManager.default.removeItem(atPath: failFlag)
 }
 
+// ---------------------------------------------------------------- リモートマイク: 既定オフ・テストモード隔離・仮想機器限定
+do {
+    put(endpoints: ["a.example:1"], profile: "default", profiles: ["default"])
+    let model = newModel()
+    check(!model.remoteMicActive && !model.remoteMicStandby && model.remoteMicState == .idle, "リモートマイク: 既定オフで開始・待機しない")
+    check(!model.remoteMicAutoReceive && !model.remoteMicHotKeyEnabled && model.remoteMicAutoStop, "リモートマイク: 自動受信・ショートカットは既定オフ、自動停止は既定オン")
+    check(model.generateRemoteMicKey() == nil && model.remoteMicKeyFingerprint == nil, "リモートマイク: テストモード (.direct) では鍵生成・ファイル書込を拒否")
+    let validHex = RemoteMicKey.generate().hexString
+    check(!model.saveRemoteMicKey(hex: validHex) && model.remoteMicKeyFingerprint == nil, "リモートマイク: テストモード (.direct) では鍵保存を拒否")
+    model.startRemoteMic()
+    if case .error(let msg) = model.remoteMicState {
+        check(msg.contains("テストモード") && !model.remoteMicActive, "リモートマイク: テストモード (.direct) では開始を拒否", msg)
+    } else {
+        check(false, "リモートマイク: テストモード (.direct) ではエラー状態になるべき", "\(model.remoteMicState)")
+    }
+    model.startRemoteMicStandby()
+    if case .error(let msg) = model.remoteMicState {
+        check(msg.contains("テストモード") && !model.remoteMicStandby, "リモートマイク: テストモード (.direct) では自動連動待機を拒否", msg)
+    } else {
+        check(false, "リモートマイク: テストモード (.direct) では待機もエラー状態になるべき", "\(model.remoteMicState)")
+    }
+    model.remoteMicAutoReceive = true
+    model.refresh()
+    check(!model.remoteMicStandby && !model.remoteMicActive, "リモートマイク: テストモード (.direct) では自動受信待機も起動しない")
+    let devs = RemoteMicAudioDevices.listVirtualLoopbackDevices()
+    check(devs.allSatisfy { $0.isVirtual }, "リモートマイク: 候補一覧に物理機器が含まれない")
+}
+
 try? FileManager.default.removeItem(at: tmp)
 print("")
 print("結果: ok=\(okCount) FAIL=\(ngCount)")
