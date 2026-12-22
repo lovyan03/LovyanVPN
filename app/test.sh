@@ -250,7 +250,7 @@ edit "$WORK/lay-ini.json" 's/"wake_count": 0,/"wake_count": 0, "endpoints": ["vp
 edit "$WORK/lay-res.json" 's/"role": "initiator"/"role": "responder"/; s/"wake_count": 0,/"wake_count": 0, "listen": ":47800", "profile": "default", "profiles": ["default", "office", "home"],/'
 out="$(lay "$WORK/lay-ini.json" "$WORK/ap-on.plist")"; rc=$?
 want_tabs="タブ.status=状態
-タブ.status.欄=health,controls,airPlay,profiles
+タブ.status.欄=health,controls,airPlay,remoteMic,profiles
 タブ.settings=設定
 タブ.settings.欄=settings,loginItem,appFooter
 タブ.log=ログ

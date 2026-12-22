@@ -9,7 +9,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// パネルのウィンドウ。最初に開くときに作り、閉じても捨てない (位置・大きさ・選んでいたタブを、次に開くまで持つ)。
     private var window: NSWindow?
     private var watch: AnyCancellable?
+    private var micWatch: AnyCancellable?
+    private var micStandbyWatch: AnyCancellable?
+    private var micDemandWatch: AnyCancellable?
+    private var micMuteWatch: AnyCancellable?
+    private var micPeerStandbyWatch: AnyCancellable?
+    private var hotKeyWatch: AnyCancellable?
     private var tabWatch: AnyCancellable?
+    private let hotKeyManager = GlobalHotKeyManager()
 
     init(options: Options) {
         model = AppModel(options: options)
@@ -19,8 +26,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(openPanel(_:))
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         NSApp.mainMenu = Self.mainMenu()
-        watch = model.$evaluation.sink { [weak self] ev in self?.show(ev.health, tip: ev.headline) }
+
+        hotKeyManager.onToggleSend = { [weak self] in
+            guard let self, self.model.remoteMicHotKeyEnabled, self.model.evaluation.status?.role == "initiator" else { return }
+            self.model.toggleRemoteMicQuick()
+        }
+        hotKeyManager.onToggleMute = { [weak self] in
+            guard let self, self.model.remoteMicHotKeyEnabled, self.model.evaluation.status?.role == "initiator", self.model.remoteMicActive else { return }
+            self.model.toggleRemoteMicMute()
+        }
+
+        // @Published の sink は willSet で発火するため、モデルを再読せず引数で渡された新しい値を必ず使う
+        watch = model.$evaluation.sink { [weak self] ev in
+            self?.refreshStatusItem(evaluation: ev)
+            self?.syncHotKeys(role: ev.status?.role)
+        }
+        micWatch = model.$remoteMicActive.sink { [weak self] active in
+            self?.refreshStatusItem(active: active)
+        }
+        micStandbyWatch = model.$remoteMicStandby.sink { [weak self] standby in
+            self?.refreshStatusItem(standby: standby)
+        }
+        micDemandWatch = model.$remoteMicExternalDemand.sink { [weak self] demand in
+            self?.refreshStatusItem(demand: demand)
+        }
+        micMuteWatch = model.$remoteMicMuted.sink { [weak self] muted in
+            self?.refreshStatusItem(muted: muted)
+        }
+        micPeerStandbyWatch = model.$remoteMicPeerStandby.sink { [weak self] peerStandby in
+            self?.refreshStatusItem(peerStandby: peerStandby)
+        }
+        hotKeyWatch = model.$remoteMicHotKeyEnabled.sink { [weak self] enabled in
+            self?.syncHotKeys(hotKeyEnabled: enabled)
+        }
         // 利用者が見ているタブを、画面の状態へ伝える (見ていない失敗の印を、そのタブを開いたときに消すため)。
         // 見ているのは、ウィンドウが表示されていて、最小化されていない間の、選んでいるタブ (Core の panelViewing)。
         // 伝えるのは、タブの切り替え (ここ) と、ウィンドウを開いたとき (openPanel)・閉じたとき (windowWillClose)・
@@ -30,6 +70,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.model.setViewing(panelViewing(shown: window.isVisible, miniaturized: window.isMiniaturized, tab: tab))
         }
         model.start()
+        syncHotKeys()
+    }
+
+    private func syncHotKeys(hotKeyEnabled: Bool? = nil, role: String?? = nil) {
+        let enabled = hotKeyEnabled ?? model.remoteMicHotKeyEnabled
+        let resolvedRole = role ?? model.evaluation.status?.role
+        let shouldEnable = model.isRemoteMicAdminMode
+            && enabled
+            && resolvedRole == "initiator"
+        if shouldEnable {
+            hotKeyManager.register()
+        } else {
+            hotKeyManager.unregister()
+        }
+    }
+
+    private func refreshStatusItem(
+        evaluation: Evaluation? = nil,
+        active: Bool? = nil,
+        standby: Bool? = nil,
+        demand: Bool? = nil,
+        muted: Bool? = nil,
+        peerStandby: Bool? = nil
+    ) {
+        let ev = evaluation ?? model.evaluation
+        show(
+            ev.health,
+            tip: ev.headline,
+            isResponder: ev.status?.role == "responder",
+            micActive: active ?? model.remoteMicActive,
+            micStandby: standby ?? model.remoteMicStandby,
+            externalDemand: demand ?? model.remoteMicExternalDemand,
+            micMuted: muted ?? model.remoteMicMuted,
+            peerStandby: peerStandby ?? model.remoteMicPeerStandby
+        )
+    }
+
+    private func showQuickMenu() {
+        let menu = NSMenu()
+        let openItem = NSMenuItem(title: "LovyanVPN パネルを開く", action: #selector(openPanel(_:)), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let canOperate = model.isRemoteMicAdminMode && remoteMicAllowedByVPN(model.evaluation) && model.isRemoteMicKeySet
+        let role = model.evaluation.status?.role
+        if role == "initiator" || role == "responder" {
+            menu.addItem(.separator())
+            if role == "initiator" {
+                let sendTitle = model.remoteMicActive ? "リモートマイク送信を停止 (⌃⌥M)" : "リモートマイク送信を開始 (⌃⌥M)"
+                let sendItem = NSMenuItem(title: sendTitle, action: #selector(quickToggleMic(_:)), keyEquivalent: "")
+                sendItem.target = self
+                sendItem.isEnabled = canOperate || model.remoteMicActive
+                menu.addItem(sendItem)
+
+                if model.remoteMicActive {
+                    let muteTitle = model.remoteMicMuted ? "ミュート解除 (⌃⌥⇧M)" : "ミュート (⌃⌥⇧M)"
+                    let muteItem = NSMenuItem(title: muteTitle, action: #selector(quickToggleMute(_:)), keyEquivalent: "")
+                    muteItem.target = self
+                    menu.addItem(muteItem)
+                }
+
+                let standbyTitle = model.remoteMicStandby ? "自動連動待機をオフ" : "自動連動待機をオン"
+                let standbyItem = NSMenuItem(title: standbyTitle, action: #selector(quickToggleStandby(_:)), keyEquivalent: "")
+                standbyItem.target = self
+                standbyItem.isEnabled = canOperate || model.remoteMicStandby
+                menu.addItem(standbyItem)
+            } else {
+                let rxTitle = model.isRemoteMicRunning ? "リモートマイク受信待機を停止" : "リモートマイク受信待機を開始"
+                let rxItem = NSMenuItem(title: rxTitle, action: #selector(quickToggleMic(_:)), keyEquivalent: "")
+                rxItem.target = self
+                rxItem.isEnabled = canOperate || model.isRemoteMicRunning
+                menu.addItem(rxItem)
+            }
+        }
+        item.menu = menu
+        item.button?.performClick(nil)
+        item.menu = nil
+    }
+
+    @objc private func quickToggleMic(_ sender: Any?) {
+        model.toggleRemoteMicQuick()
+    }
+
+    @objc private func quickToggleMute(_ sender: Any?) {
+        model.toggleRemoteMicMute()
+    }
+
+    @objc private func quickToggleStandby(_ sender: Any?) {
+        model.toggleRemoteMicStandbyQuick()
     }
 
     /// ウィンドウを閉じても、アプリは終わらない (メニューバーに残り、項目を押せば、また開く)。
@@ -42,17 +171,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // ------------------------------------------------------------ パネルのウィンドウ
 
-    /// メニューバーの項目を押した: ウィンドウを開く。既に開いていれば前面に出し、最小化していれば戻す。
+    /// メニューバーの項目を押した: 右クリック時はクイックメニュー、左クリック時はウィンドウを開く。既に開いていれば前面に出し、最小化していれば戻す。
     @objc private func openPanel(_ sender: Any?) {
-        model.refresh()
-        model.refreshLogin() // ログイン項目は、システム設定の側で変わる。押すたびに取り直す
+        if !(sender is NSMenuItem), let ev = NSApp.currentEvent, ev.type == .rightMouseUp || ev.modifierFlags.contains(.control) {
+            showQuickMenu(); return
+        }
+        model.refresh(); model.refreshLogin()
         let window = self.window ?? makeWindow()
         self.window = window
-        // 閉じていたウィンドウを開くときだけ、開くタブを選び直す (前面に出すだけ・最小化や隠した状態から戻すだけなら、変えない)
         if !window.isVisible && !window.isMiniaturized && !NSApp.isHidden {
             panel.tab = panelTabOnOpen(current: panel.tab, editingSettings: model.draftKind != nil)
         }
-        NSApp.activate(ignoringOtherApps: true) // Dock に出ないアプリは、自動では前面にならない
+        NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(sender) }
         window.makeKeyAndOrderFront(sender)
         syncViewing()
@@ -123,11 +253,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return main
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        hotKeyManager.unregister()
+        model.stopRemoteMic(reason: .userStop)
+    }
+
     /// メニューバーの表示。色が見分けにくくても分かるよう、区分ごとに記号の形も変える。
-    private func show(_ health: Health, tip: String) {
+    private func show(
+        _ health: Health,
+        tip: String,
+        isResponder: Bool,
+        micActive: Bool,
+        micStandby: Bool,
+        externalDemand: Bool,
+        micMuted: Bool,
+        peerStandby: Bool
+    ) {
         guard let button = item.button else { return }
         let (symbol, color, fallback) = Self.look(health)
-        button.toolTip = "LovyanVPN: \(tip)"
+        let micSuffix: String
+        let tipExtra: String
+        if micActive {
+            micSuffix = micMuted ? " MUTE" : " MIC"
+            tipExtra = micMuted ? " (リモートマイク: ミュート中)" : " (リモートマイク稼働中)"
+        } else if isResponder && externalDemand && !peerStandby {
+            micSuffix = " MIC?"
+            tipExtra = " (仮想マイク要求中・送信側が自動待機オフ)"
+        } else if !isResponder && micStandby {
+            micSuffix = " MIC…"
+            tipExtra = " (リモートマイク: 自動連動待機中)"
+        } else {
+            micSuffix = ""
+            tipExtra = ""
+        }
+        button.toolTip = "LovyanVPN: \(tip)\(tipExtra)"
         if var image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip) {
             if let color = color, let tinted = image.withSymbolConfiguration(.init(paletteColors: [color])) {
                 image = tinted
@@ -136,10 +295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 image.isTemplate = true // メニューバーの色 (明暗) に合わせる
             }
             button.image = image
-            button.title = ""
+            button.title = micSuffix
         } else {
             button.image = nil
-            button.title = fallback
+            button.title = "\(fallback)\(micSuffix)"
         }
     }
 

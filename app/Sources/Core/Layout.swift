@@ -23,6 +23,7 @@ public enum PanelSection: String, CaseIterable {
     case health      // 接続状態の表示 (見出し・補足・役割ほかの行)
     case controls    // 開始・停止・再起動と、その結果
     case airPlay     // AirPlay 連動 (不一致の表示と、同期)
+    case remoteMic   // リモートマイク連携 (既定オフ。initiator=送信、responder=受信)
     case profiles    // プロファイルの一覧・切り替え・追加・削除・名前の変更
     case settings    // 接続先・待ち受けポートの表示と編集
     case loginItem   // ログイン時に開く
@@ -31,7 +32,7 @@ public enum PanelSection: String, CaseIterable {
 
     public var tab: PanelTab {
         switch self {
-        case .health, .controls, .airPlay, .profiles: return .status
+        case .health, .controls, .airPlay, .remoteMic, .profiles: return .status
         case .settings, .loginItem, .appFooter: return .settings
         case .log: return .log
         }

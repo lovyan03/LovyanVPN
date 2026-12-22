@@ -27,6 +27,8 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>LovyanVPN のリモートマイク機能で接続先 Mac へ音声を送るためにマイクを使用します（既定オフ）。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

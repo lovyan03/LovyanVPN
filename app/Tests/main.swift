@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 // 公開用の状態ファイルの解釈と、lovyanvpnctl の実行の試験。XCTest を使わない (swiftc だけで作って動かせる)。
 // 実ファイル・実物の lovyanvpnctl・管理者の確認は使わない: 状態は固定のデータと固定の時刻、lovyanvpnctl は一時ディレクトリの代役。
@@ -1618,11 +1619,11 @@ do {
     check(PanelTab.allCases == [.status, .settings, .log], "タブ: 「状態」「設定」「ログ」の 3 つが、この順", "\(PanelTab.allCases)")
     check(PanelTab.allCases.map(\.title) == ["状態", "設定", "ログ"], "タブ: 見出し", "\(PanelTab.allCases.map(\.title))")
     check(PanelTab.allCases.first == .status && panelTabOnOpen(current: .status, editingSettings: false) == .status, "タブ: 開いたときの既定は「状態」")
-    check(panelSections(.status) == [.health, .controls, .airPlay, .profiles], "タブ「状態」: 接続状態・開始/停止/再起動・AirPlay 連動・プロファイル (上から順)", "\(panelSections(.status))")
+    check(panelSections(.status) == [.health, .controls, .airPlay, .remoteMic, .profiles], "タブ「状態」: 接続状態・開始/停止/再起動・AirPlay 連動・リモートマイク・プロファイル (上から順)", "\(panelSections(.status))")
     check(panelSections(.settings) == [.settings, .loginItem, .appFooter], "タブ「設定」: 接続先/待ち受けポートの編集・ログイン項目・終了 (上から順)", "\(panelSections(.settings))")
     check(panelSections(.log) == [.log], "タブ「ログ」: 記録の末尾だけ", "\(panelSections(.log))")
     // 欄ごとの所属 (表を取り違えたときに、どの欄かが分かるよう、1 つずつ)
-    let want: [(PanelSection, PanelTab)] = [(.health, .status), (.controls, .status), (.airPlay, .status), (.profiles, .status),
+    let want: [(PanelSection, PanelTab)] = [(.health, .status), (.controls, .status), (.airPlay, .status), (.remoteMic, .status), (.profiles, .status),
                                              (.settings, .settings), (.loginItem, .settings), (.appFooter, .settings), (.log, .log)]
     for (s, t) in want { check(s.tab == t, "タブ: 欄 \(s.rawValue) は「\(t.title)」に出す", "\(s.tab)") }
     check(want.count == PanelSection.allCases.count && Set(want.map { $0.0 }) == Set(PanelSection.allCases), "タブ: 上の表が、全ての欄を尽くしている")
@@ -1727,6 +1728,219 @@ do {
     }
     check(!ctlArgsAllowed(["set-mtu"]), "ctlArgsAllowed set-mtu 引数なし拒否")
     check(!ctlArgsAllowed(["set-mtu", "1200", "1400"]), "ctlArgsAllowed set-mtu 引数過多拒否")
+}
+
+// ------------------------------------------------------------ リモートマイク (プロトコル・認証・リプレイ・ジッタ/ドリフト・feth 検証)
+do {
+    // 1. 鍵生成と hex 往復・不正値拒否
+    let k1 = RemoteMicKey.generate()
+    let k2 = RemoteMicKey.generate()
+    check(k1.bytes.count == 32 && k1.hexString.count == 64 && k1 != k2, "RemoteMicKey: 32バイト鍵の生成")
+    check(RemoteMicKey(hex: k1.hexString) == k1, "RemoteMicKey: hex 往復一致")
+    check(RemoteMicKey(hex: k1.hexString.uppercased()) == k1, "RemoteMicKey: 大文字 hex 受理")
+    check(RemoteMicKey(hex: "abcd") == nil && RemoteMicKey(hex: String(repeating: "z", count: 64)) == nil, "RemoteMicKey: 短すぎ・非hex 拒否")
+    check(RemoteMicKey(hex: "+f" + String(repeating: "00", count: 31)) == nil, "RemoteMicKey: 符号付き文字 (+f) 拒否")
+
+    // 2. 全パケット型のエンコード/デコード + MTU 1200 収容 + 改ざん・鍵違い拒否
+    let pcm480 = (0..<480).map { i -> Int16 in Int16(sin(Double(i) * 0.1) * 16000.0) }
+    let packets: [RemoteMicPacket] = [
+        .hello(clientNonce: 0x1122334455667788, sampleRate: 24000, frameSamples: 480),
+        .hello(clientNonce: 0x1122334455667789, sampleRate: 24000, frameSamples: 480, autoStart: true),
+        .welcome(clientNonce: 0x1122334455667788, serverNonce: 0xAABBCCDDEEFF0011, sampleRate: 24000, frameSamples: 480),
+        .audio(sessionID: 0xAABBCCDDEEFF0011, seq: 42, sampleRate: 24000, pcm: pcm480),
+        .ack(sessionID: 0xAABBCCDDEEFF0011, ackSeq: 42, flags: 0),
+        .ack(sessionID: 0xAABBCCDDEEFF0011, ackSeq: 43, flags: RemoteMicAckFlags.demandValid | RemoteMicAckFlags.demandActive, demandGen: 7),
+        .bye(sessionID: 0xAABBCCDDEEFF0011, reason: RemoteMicByeReason.outputLost.rawValue),
+        .standby(clientNonce: 0x1111222233334444, capabilities: RemoteMicStandbyCaps.autoStart | RemoteMicStandbyCaps.autoStop, lastDemandGen: 5),
+        .standbyAck(clientNonce: 0x1111222233334444, demandGen: 6, flags: RemoteMicStandbyAckFlags.demandValid | RemoteMicStandbyAckFlags.demandActive | RemoteMicStandbyAckFlags.deviceReady)
+    ]
+    for pkt in packets {
+        let encoded = RemoteMicCodec.encode(pkt, key: k1)
+        check(encoded.count + 28 <= 1200, "RemoteMicCodec: IP+UDP 込み MTU 1200 以下 (len=\(encoded.count))")
+        check(RemoteMicCodec.decode(encoded, key: k1) == pkt, "RemoteMicCodec: 往復デコード一致")
+        check(RemoteMicCodec.decode(encoded, key: k2) == nil, "RemoteMicCodec: 鍵不一致を拒否")
+        var tampered = encoded
+        tampered[tampered.count / 2] ^= 0x01
+        check(RemoteMicCodec.decode(tampered, key: k1) == nil, "RemoteMicCodec: ペイロード 1bit 改ざんを拒否")
+        var tamperedMAC = encoded
+        tamperedMAC[tamperedMAC.count - 1] ^= 0x80
+        check(RemoteMicCodec.decode(tamperedMAC, key: k1) == nil, "RemoteMicCodec: MAC 1bit 改ざんを拒否")
+    }
+    // 新 ACK (demandGen 付き) でもペイロード長は旧版互換の 20B (全体 42B = 6 + 20 + 16) を維持すること
+    let ackWithGen = RemoteMicCodec.encode(.ack(sessionID: 1, ackSeq: 2, flags: RemoteMicAckFlags.demandValid | RemoteMicAckFlags.demandActive, demandGen: 12345), key: k1)
+    check(ackWithGen.count == 42, "RemoteMicCodec: demandGen 付き ACK も旧版互換の 42B を維持 (len=\(ackWithGen.count))")
+    check(RemoteMicCodec.decode(ackWithGen, key: k1) == .ack(sessionID: 1, ackSeq: 2, flags: RemoteMicAckFlags.demandValid | RemoteMicAckFlags.demandActive, demandGen: 12345), "RemoteMicCodec: demandGen 付き ACK 往復一致")
+    // sessionID=0 や seq=0 の audio は拒否
+    let badAudio = RemoteMicCodec.encode(.audio(sessionID: 0, seq: 1, sampleRate: 24000, pcm: [1, 2]), key: k1)
+    check(RemoteMicCodec.decode(badAudio, key: k1) == nil, "RemoteMicCodec: sessionID=0 の audio を拒否")
+    let badSeq = RemoteMicCodec.encode(.audio(sessionID: 1, seq: 0, sampleRate: 24000, pcm: [1, 2]), key: k1)
+    check(RemoteMicCodec.decode(badSeq, key: k1) == nil, "RemoteMicCodec: seq=0 の audio を拒否")
+
+    // 3. リプレイ防止ウィンドウ
+    var rw = MicReplayWindow()
+    check(!rw.accept(0), "MicReplayWindow: seq=0 を拒否")
+    check(rw.accept(1) && rw.accept(2) && rw.accept(4) && rw.accept(3), "MicReplayWindow: 順序逆転を受理")
+    check(!rw.accept(2) && !rw.accept(3), "MicReplayWindow: 重複を拒否")
+    check(rw.accept(100) && !rw.accept(36) && rw.accept(37), "MicReplayWindow: 64幅境界 (36=拒否, 37=受理)")
+
+    // 4. ACK トラッカー
+    var atTracker = MicAckTracker()
+    check(!atTracker.accept(ackSeq: 0, lastSentSeq: 10), "MicAckTracker: ackSeq=0 拒否")
+    check(!atTracker.accept(ackSeq: 11, lastSentSeq: 10), "MicAckTracker: 未送信 seq 拒否")
+    check(atTracker.accept(ackSeq: 5, lastSentSeq: 10), "MicAckTracker: 正常 ACK 受理")
+    check(!atTracker.accept(ackSeq: 4, lastSentSeq: 10), "MicAckTracker: 巻き戻り ACK 拒否")
+    check(!atTracker.accept(ackSeq: 5, lastSentSeq: 10), "MicAckTracker: 同値 ACK 再送を拒否")
+    check(atTracker.accept(ackSeq: 10, lastSentSeq: 10), "MicAckTracker: 前進 ACK 受理")
+
+    // 5. ジッタバッファ (アンダーラン無音・24kHz->48kHz 変換・+100ppm/-100ppm 長時間ドリフト吸収)
+    let jb = MicJitterBuffer(sampleRate: 24000)
+    var outBuf = [Float](repeating: 1.0, count: 480)
+    let beforePrime = outBuf.withUnsafeMutableBufferPointer { jb.pop(count: 480, into: $0.baseAddress!) }
+    check(!beforePrime && outBuf.allSatisfy { $0 == 0.0 }, "MicJitterBuffer: 未プライミング時は無音")
+
+    // 24kHz パケットを 48kHz デバイス (rateRatio=0.5) で再生
+    let jbResample = MicJitterBuffer(sampleRate: 24000)
+    for _ in 0..<4 { jbResample.push(pcmInt16: [Int16](repeating: 16384, count: 480)) }
+    var out960 = [Float](repeating: 0.0, count: 960)
+    let okResample = out960.withUnsafeMutableBufferPointer { jbResample.pop(count: 960, into: $0.baseAddress!, rateRatio: 0.5) }
+    check(okResample && abs(out960[100] - 0.5) < 0.02, "MicJitterBuffer: 24kHz->48kHz リサンプル再生")
+
+    // 長時間 +416ppm ドリフトシミュレーション (高水位 2160 を超えて補正が働き溢れず安定)
+    let jbDriftPos = MicJitterBuffer(sampleRate: 24000)
+    for _ in 0..<3 { jbDriftPos.push(pcmInt16: [Int16](repeating: 8192, count: 480)) }
+    var tmp480 = [Float](repeating: 0, count: 480)
+    for i in 0..<4000 {
+        let extra = (i % 10 == 0) ? 2 : 0
+        jbDriftPos.push(pcmInt16: [Int16](repeating: 8192, count: 480 + extra))
+        _ = tmp480.withUnsafeMutableBufferPointer { jbDriftPos.pop(count: 480, into: $0.baseAddress!) }
+    }
+    check(jbDriftPos.driftCorrections > 0 && jbDriftPos.overruns == 0 && jbDriftPos.underruns == 0, "MicJitterBuffer: 正方向ドリフト補正 (corr=\(jbDriftPos.driftCorrections), over=\(jbDriftPos.overruns), under=\(jbDriftPos.underruns))")
+
+    // 長時間 -416ppm ドリフトシミュレーション (低水位 840 を下回って補正が働き枯れず安定)
+    let jbDriftNeg = MicJitterBuffer(sampleRate: 24000)
+    for _ in 0..<3 { jbDriftNeg.push(pcmInt16: [Int16](repeating: 8192, count: 480)) }
+    for i in 0..<6500 {
+        let less = (i % 10 == 0) ? 2 : 0
+        jbDriftNeg.push(pcmInt16: [Int16](repeating: 8192, count: 480 - less))
+        _ = tmp480.withUnsafeMutableBufferPointer { jbDriftNeg.pop(count: 480, into: $0.baseAddress!) }
+    }
+    check(jbDriftNeg.driftCorrections > 0 && jbDriftNeg.overruns == 0 && jbDriftNeg.underruns == 0, "MicJitterBuffer: 負方向ドリフト補正 (corr=\(jbDriftNeg.driftCorrections), over=\(jbDriftNeg.overruns), under=\(jbDriftNeg.underruns))")
+
+    // 6. トンネル IP サブネット判定
+    let iface = TunnelInterfaceIPv4(
+        name: "feth11100", ip: "10.99.1.2", netmask: "255.255.255.0",
+        ipRaw: TunnelInterfaceIPv4.parseIPv4("10.99.1.2")!,
+        maskRaw: TunnelInterfaceIPv4.parseIPv4("255.255.255.0")!
+    )
+    check(iface.defaultResponderIP == "10.99.1.1", "TunnelInterfaceIPv4: 既定 responder IP 推定")
+    check(iface.contains(ip: "10.99.1.1") && !iface.contains(ip: "192.168.1.1"), "TunnelInterfaceIPv4: 同一サブネット判定")
+
+    // 7. VPN 連動ガード
+    check(remoteMicAllowedByVPN(evaluate(profiled(), now: at(1))), "remoteMicAllowedByVPN: connected は許可")
+    check(!remoteMicAllowedByVPN(evaluate(profiled(["state": "stopped"]), now: at(1))), "remoteMicAllowedByVPN: stopped は拒否")
+    check(!remoteMicAllowedByVPN(evaluate(.missing, now: at(1))), "remoteMicAllowedByVPN: unknown は拒否")
+
+    // 8. 多チャンネル (8ch + ChannelLayout / VoiceProcessingIO 相当) のモノラル化と 48kHz->24kHz 変換
+    if let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 8) {
+        let fmt8ch = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, interleaved: false, channelLayout: layout)
+        if let mono48 = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false),
+           let target24 = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false),
+           let inBuf = AVAudioPCMBuffer(pcmFormat: fmt8ch, frameCapacity: 1024),
+           let conv = AVAudioConverter(from: mono48, to: target24) {
+            inBuf.frameLength = 1024
+            if let ptrs = inBuf.floatChannelData {
+                for c in 0..<8 {
+                    for i in 0..<1024 {
+                        ptrs[c][i] = sin(Float(i) * 0.1) * 0.5
+                    }
+                }
+            }
+            let monoBuf = RemoteMicPCMConverter.downmixToMono(inBuf, monoFormat: mono48)
+            check(monoBuf != nil && monoBuf?.frameLength == 1024, "RemoteMicPCMConverter: 8ch->1ch ダウンミックス成功")
+            if let monoBuf, let outBuf = AVAudioPCMBuffer(pcmFormat: target24, frameCapacity: 600) {
+                var provided = false
+                var convErr: NSError?
+                let st = conv.convert(to: outBuf, error: &convErr) { _, outStatus in
+                    if provided { outStatus.pointee = .noDataNow; return nil }
+                    provided = true
+                    outStatus.pointee = .haveData
+                    return monoBuf
+                }
+                var peak: Float = 0
+                if let ch = outBuf.floatChannelData?[0] {
+                    for i in 0..<Int(outBuf.frameLength) { peak = max(peak, abs(ch[i])) }
+                }
+                check(st != .error && outBuf.frameLength > 0 && peak > 0.35, "RemoteMicPCMConverter: 8ch 経由 48kHz->24kHz 変換で無音にならない (peak=\(peak))")
+            }
+        } else {
+            check(false, "RemoteMicPCMConverter: 8ch テスト用変換器初期化失敗")
+        }
+    } else {
+        check(false, "RemoteMicPCMConverter: 8ch テスト用レイアウト初期化失敗")
+    }
+
+    // 9. MicDemandTracker (フェイルクローズ・世代逆転・同一世代矛盾・手動時の利用前→利用中→終了)
+    var dtAuto = MicDemandTracker(autoStarted: true, autoStopEnabled: true)
+    check(dtAuto.observe(demandValid: true, demandActive: true, demandGen: 10) == .keepRunning, "MicDemandTracker(auto): 需要あり継続")
+    check(dtAuto.observe(demandValid: true, demandActive: false, demandGen: 9) == .keepRunning, "MicDemandTracker(auto): 古い世代の遅延パケットは無視")
+    if case .stopNow = dtAuto.observe(demandValid: true, demandActive: false, demandGen: 10) {
+        check(true, "MicDemandTracker(auto): 同一世代矛盾はフェイルクローズ停止")
+    } else {
+        check(false, "MicDemandTracker(auto): 同一世代矛盾が停止しなかった")
+    }
+    var dtAutoInvalid = MicDemandTracker(autoStarted: true, autoStopEnabled: true)
+    if case .stopNow = dtAutoInvalid.observe(demandValid: false, demandActive: true, demandGen: 1) {
+        check(true, "MicDemandTracker(auto): 監視無効(demandValid=false)はフェイルクローズ停止")
+    } else {
+        check(false, "MicDemandTracker(auto): 監視無効が停止しなかった")
+    }
+    var dtAutoEnd = MicDemandTracker(autoStarted: true, autoStopEnabled: true)
+    check(dtAutoEnd.observe(demandValid: true, demandActive: true, demandGen: 1) == .keepRunning, "MicDemandTracker(auto): 世代1需要あり")
+    if case .stopNow = dtAutoEnd.observe(demandValid: true, demandActive: false, demandGen: 2) {
+        check(true, "MicDemandTracker(auto): 世代2需要終了で即停止")
+    } else {
+        check(false, "MicDemandTracker(auto): 世代2需要終了で停止しなかった")
+    }
+
+    var dtManual = MicDemandTracker(autoStarted: false, autoStopEnabled: true)
+    check(dtManual.observe(demandValid: true, demandActive: false, demandGen: 1) == .keepRunning, "MicDemandTracker(manual): 利用前(false)では止めない")
+    check(dtManual.observe(demandValid: true, demandActive: true, demandGen: 2) == .keepRunning, "MicDemandTracker(manual): 利用中(true)を観測")
+    if case .stopNow = dtManual.observe(demandValid: true, demandActive: false, demandGen: 3) {
+        check(true, "MicDemandTracker(manual): 利用中→終了(false)で自動停止")
+    } else {
+        check(false, "MicDemandTracker(manual): 利用中→終了で自動停止しなかった")
+    }
+
+    var dtManualOff = MicDemandTracker(autoStarted: false, autoStopEnabled: false)
+    check(dtManualOff.observe(demandValid: true, demandActive: true, demandGen: 1) == .keepRunning, "MicDemandTracker(manual-off): true 継続")
+    check(dtManualOff.observe(demandValid: true, demandActive: false, demandGen: 2) == .keepRunning, "MicDemandTracker(manual-off): 自動停止オフなら false でも継続")
+
+    // 10. RemoteMicKeyStore (0700 ディレクトリ / 0600 ファイル原子的保存・symlink 拒否・過剰権限拒否)
+    let ksTmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lovyanvpn-keystore-\(UUID().uuidString)", isDirectory: true)
+    let ksDir = ksTmp.appendingPathComponent("LovyanVPN", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: ksTmp) }
+    check(RemoteMicKeyStore.load(directory: ksDir) == nil, "RemoteMicKeyStore: 未作成時は nil")
+    check(RemoteMicKeyStore.save(k1, directory: ksDir), "RemoteMicKeyStore: 初回保存成功")
+    check(RemoteMicKeyStore.load(directory: ksDir) == k1, "RemoteMicKeyStore: 保存した鍵を正しく読込")
+    var stDir = stat()
+    var stFile = stat()
+    let keyPath = RemoteMicKeyStore.keyFileURL(directory: ksDir).path
+    check(lstat(ksDir.path, &stDir) == 0 && (stDir.st_mode & 0o777) == 0o700, "RemoteMicKeyStore: ディレクトリ権限は 0700")
+    check(lstat(keyPath, &stFile) == 0 && (stFile.st_mode & 0o777) == 0o600, "RemoteMicKeyStore: 鍵ファイル権限は 0600")
+    check(RemoteMicKeyStore.save(k2, directory: ksDir) && RemoteMicKeyStore.load(directory: ksDir) == k2, "RemoteMicKeyStore: 上書き原子的更新")
+    // group/other 読取可 (0644) は拒否
+    _ = chmod(keyPath, 0o644)
+    check(RemoteMicKeyStore.load(directory: ksDir) == nil, "RemoteMicKeyStore: 権限 0644 の鍵ファイルは読込拒否")
+    // symlink は読込・保存とも拒否
+    _ = unlink(keyPath)
+    let decoy = ksTmp.appendingPathComponent("decoy.key").path
+    FileManager.default.createFile(atPath: decoy, contents: Data((k1.hexString + "\n").utf8))
+    _ = chmod(decoy, 0o600)
+    _ = symlink(decoy, keyPath)
+    check(RemoteMicKeyStore.load(directory: ksDir) == nil, "RemoteMicKeyStore: symlink の鍵ファイルは読込拒否")
+    check(!RemoteMicKeyStore.save(k1, directory: ksDir), "RemoteMicKeyStore: symlink 上書き保存を拒否")
+    _ = unlink(keyPath)
+    check(RemoteMicKeyStore.save(k1, directory: ksDir) && RemoteMicKeyStore.delete(directory: ksDir) && RemoteMicKeyStore.load(directory: ksDir) == nil, "RemoteMicKeyStore: 削除後は nil")
 }
 
 print("")
